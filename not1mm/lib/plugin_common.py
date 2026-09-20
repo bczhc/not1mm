@@ -635,7 +635,8 @@ def imp_adif(self):
         return
     logger.debug(f"Selected file '{filename}' to import from")
 
-    # read in content in binary mode (in case of illegal characters)
+    # Read in binary mode so we keep every byte (the file may contain UTF-8
+    # multi-byte characters as well as stray illegal bytes).
     try:
         with open(filename, "rb") as file:
             file_content = file.read()
@@ -643,13 +644,22 @@ def imp_adif(self):
         self.show_message_box(f"Error: {e}")
         return
 
-    # filter out anything beyond 7-bit ASCII
-    ascii_content = ""
-    for b in file_content:
-        if b < 128:
-            ascii_content = ascii_content + chr(b)
+    # ADIF field lengths are byte counts. Decode as Latin-1 so each byte maps
+    # to exactly one character, which keeps those lengths correct while the
+    # parser walks the file. The values are re-decoded from UTF-8 afterwards
+    # so non-ASCII text (names, notes, QTH, ...) survives the round-trip.
+    latin1_content = file_content.decode("latin-1")
+    try:
+        qsos_raw, _adif_header = adif_io.read_from_string(latin1_content)
+    except adif_io.AdifError as e:
+        logger.exception("Failed to parse ADIF file '%s'", filename)
+        self.show_message_box(f"Error importing ADIF:\n{e}")
+        return
 
-    qsos_raw, _adif_header = adif_io.read_from_string(ascii_content)
+    for qso in qsos_raw:
+        for key, value in list(qso.items()):
+            qso[key] = value.encode("latin-1").decode("utf-8", errors="replace")
+
     qsos_sorted = sorted(qsos_raw, key=adif_io.time_on)
 
     num_qsos = len(qsos_sorted)

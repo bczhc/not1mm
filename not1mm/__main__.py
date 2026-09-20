@@ -2183,9 +2183,10 @@ class MainWindow(QtWidgets.QMainWindow):
                         """Reset this too, in case user set it"""
                         self.RoverLocation = ""
                         """Inform check window in case this is a change of contest"""
-                        self.check_window.database.current_contest = self.pref.get(
-                            "contest"
-                        )
+                        if self.check_window:
+                            self.check_window.database.current_contest = self.pref.get(
+                                "contest"
+                            )
 
                         self.contest = doimp(self.contest_settings.get("ContestName"))
                         logger.debug("Loaded Contest Name = %s", self.contest.name)

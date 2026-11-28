@@ -11,6 +11,7 @@ from PyQt6.QtCore import QEventLoop, QObject, QThread, pyqtSignal
 
 from not1mm.lib.cat_fake import FakeCAT
 from not1mm.lib.cat_flrig import FlrigCAT
+from not1mm.lib.cat_radioserver import RadioServerCAT
 from not1mm.lib.cat_rigctld import RigctldCAT
 from not1mm.lib.cat_tci import TciCAT
 
@@ -58,6 +59,8 @@ class Radio(QObject):
                 self.cat = FlrigCAT(self.host, self.port)
             elif self.interface == "rigctld":
                 self.cat = RigctldCAT(self.host, self.port)
+            elif self.interface == "radioserver":
+                self.cat = RadioServerCAT(self.host, self.port)
             elif self.interface == "tci":
                 self.cat = TciCAT(self.host, self.port)
             else:

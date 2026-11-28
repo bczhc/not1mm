@@ -80,6 +80,7 @@ from not1mm.lib import catppuccin
 from not1mm.lib.about import About
 from not1mm.lib.cwinterface import CW
 from not1mm.lib.database import DataBase
+from not1mm.lib.radio_cw_keyer import RadioCwKeyer
 from not1mm.lib.edit_macro import EditMacro
 from not1mm.lib.edit_rove import Rove
 from not1mm.lib.edit_station import EditStation
@@ -299,6 +300,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self.server_message_watch_timer = QtCore.QTimer()
         self.server_message_watch_timer.timeout.connect(self.check_udp_queue)
         self.server_message_watch_timer.start(1000)
+        self.radiokeyer = None
+        self.keyer_busy_timer = QtCore.QTimer()
+        self.keyer_busy_timer.timeout.connect(self._poll_keyer_busy)
+        self.keyer_busy_timer.start(200)
         self.inputs_dict = {
             self.callsign: "callsign",
             self.sent: "sent",
@@ -2661,6 +2666,8 @@ class MainWindow(QtWidgets.QMainWindow):
         None
         """
         self.pref["cw_speed"] = self.cw_speed.value()
+        if self.radiokeyer is not None:
+            self.radiokeyer.set_wpm(self.cw_speed.value())
         if self.cw is None:
             return
         self.cw.speed = self.cw_speed.value()
@@ -2676,6 +2683,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.auto_cq = False
         self.leftdot.hide()
         self.cwprogressBar.hide()
+        if self.radiokeyer is not None:
+            self.radiokeyer.abort()
+            self._set_keyer_busy(False)
         if self.cw is not None:
             if self.cw.servertype == 1:
                 self.cw.sendcw("\x1b4")
@@ -3764,9 +3774,16 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.process_macro(function_key.toolTip()), rxafter=rttysendrx
             )
             return
-        if self.cw:
+        if self.radiokeyer or self.cw:
             macro_contests = self.process_macro(function_key.toolTip())
             if macro_contests == "":
+                return
+            if self.radiokeyer is not None:
+                if self.radiokeyer.is_busy():
+                    self._set_keyer_busy(True)
+                    return
+                self.radiokeyer.send(macro_contests + " ")
+                self._set_keyer_busy(True)
                 return
             if self.pref.get("cwtype") == 3 and self.rig_control is not None:
                 self.rig_control.sendcw(macro_contests + " ")
@@ -3775,6 +3792,18 @@ class MainWindow(QtWidgets.QMainWindow):
             if self.pref.get("cwtype") == 2:
                 # I put this back in 'cause no one will know to update winkeyerserial.
                 time.sleep(0.2)
+
+    def _set_keyer_busy(self, busy: bool) -> None:
+        """Show/hide the busy indicator (red dot = keyer transmitting)."""
+        if busy:
+            self.rightdot.show()
+        else:
+            self.rightdot.hide()
+
+    def _poll_keyer_busy(self) -> None:
+        """Periodically sync the busy indicator with the keyer daemon."""
+        if self.radiokeyer is not None:
+            self._set_keyer_busy(self.radiokeyer.is_busy())
 
     def set_running(self, run: bool) -> None:
         """Set Run/S&P. Avoid re-reading all state when nothing changed."""
@@ -3893,7 +3922,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.rig_control = None
         self.fldigi_util = FlDigi_Comm()
 
-        if self.pref.get("useflrig", False) is True:
+        if self.pref.get("useradioserver", False) is True:
+            logger.debug(
+                "Using radio-server: %s",
+                f"{self.pref.get('CAT_ip')} {self.pref.get('CAT_port')}",
+            )
+            self.rig_control = Radio(
+                "radioserver",
+                self.pref.get("CAT_ip", "127.0.0.1"),
+                int(self.pref.get("CAT_port", 6789)),
+            )
+
+        elif self.pref.get("useflrig", False) is True:
             logger.debug(
                 "Using flrig: %s",
                 f"{self.pref.get('CAT_ip')} {self.pref.get('CAT_port')}",
@@ -3954,6 +3994,17 @@ class MainWindow(QtWidgets.QMainWindow):
             self.cw.speed = int(self.pref.get("cw_speed", 20))
             if self.cw.servertype == 2:
                 self.cw.set_winkeyer_speed(int(self.pref.get("cw_speed", 20)))
+
+        if self.radiokeyer is not None:
+            self.radiokeyer.close()
+        self.radiokeyer = None
+        if self.pref.get("useradiokeyer", False) is True:
+            self.radiokeyer = RadioCwKeyer(
+                self.pref.get("radiokeyer_ip", "127.0.0.1"),
+                int(self.pref.get("radiokeyer_port", 6789)),
+            )
+            self.cw_speed.setValue(int(self.pref.get("cw_speed", 20)))
+            self.radiokeyer.set_wpm(int(self.pref.get("cw_speed", 20)))
 
         self.n1mm = None
         if self.pref.get("send_n1mm_packets", False):

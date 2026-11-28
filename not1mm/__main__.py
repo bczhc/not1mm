@@ -111,7 +111,6 @@ from not1mm.lib.select_contest import SelectContest
 from not1mm.lib.settings import Settings
 from not1mm.lib.super_check_partial import SCP
 from not1mm.lib.version import __version__
-from not1mm.lib.versiontest import VersionTest
 from not1mm.logwindow import LogWindow
 from not1mm.lookupservice import LookupService
 from not1mm.radio import Radio
@@ -990,16 +989,6 @@ class MainWindow(QtWidgets.QMainWindow):
             self.vfo_window.hide()
 
         self.cwspeed_spinbox_changed()
-
-        if not DEBUG_ENABLED and VersionTest(__version__).test():
-            self.show_message_box(
-                "There is a newer version of not1mm available.\n"
-                "You can update to the current version by using:\n\n"
-                "pip install -U not1mm\n\tor\n"
-                "pipx upgrade not1mm\n\tor\n"
-                "uv tool install not1mm@latest",
-                blocking=False,
-            )
 
         self.udp_socket = QtNetwork.QUdpSocket()
         b_result = self.udp_socket.bind(

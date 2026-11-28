@@ -2787,6 +2787,15 @@ class MainWindow(QtWidgets.QMainWindow):
         """
         Common key intercept code for eventFilter and keyPressEvent.
         """
+        # Up/Down arrow on the callsign field adjusts the CW speed.
+        if obj == self.callsign:
+            if event.key() == Qt.Key.Key_Up:
+                self.cw_speed.setValue(self.cw_speed.value() + 1)
+                return True
+            if event.key() == Qt.Key.Key_Down:
+                self.cw_speed.setValue(self.cw_speed.value() - 1)
+                return True
+
         key_bindings = self.pref.get(
             "key_bindings", not1mm.actions.default_key_bindings
         )

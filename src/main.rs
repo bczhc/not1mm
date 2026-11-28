@@ -1,12 +1,13 @@
 //! radio-server: TCP CW keyer + rig frequency daemon (pure Rust, no rigctl/flrig).
 //!
 //! One process handles both:
-//!   - CW keying over a serial DTR/RTS line (see --serial / --line)
+//!   - CW keying over a serial port. Two lines:
+//!       --line     key line (carrier), default DTR
+//!       --ptt-line PTT line (TX hold, no carrier), default RTS; "off" disables
+//!     This is the classic "manual CW" setup: PTT switches TX/RX, the key gates
+//!     the carrier. Requires the rig to have break-in OFF and RPTT SELECT = RTS
+//!     (or whatever --ptt-line names) with PC KEYING = DTR on a Yaesu FT-710.
 //!   - rig frequency/mode via direct CAT over the rig's serial port (--rig-device)
-//!
-//! The rig side speaks the Yaesu FT-710 CAT protocol directly:
-//!   - `FA;` -> `FA` + 9 digit Hz + `;`
-//!   - `MD0;` -> `MD` + band + mode-code + `;`
 //!
 //! TCP protocol (newline-terminated):
 //!   - `<text>`     send Morse; replies OK/BUSY (dropped while busy)
@@ -34,11 +35,15 @@ struct Cli {
     #[arg(long, default_value = "/dev/ttyUSB1")]
     serial: String,
 
-    /// Keying line: dtr or rts
+    /// Keying line (carrier): dtr or rts
     #[arg(long, default_value = "dtr")]
     line: String,
 
-    /// Invert keying polarity (key on = low)
+    /// PTT line (TX hold): rts, dtr, or off
+    #[arg(long, default_value = "rts")]
+    ptt_line: String,
+
+    /// Invert line polarity (key/PTT on = low)
     #[arg(long)]
     invert: bool,
 
@@ -73,28 +78,48 @@ enum Line {
     Rts,
 }
 
+fn parse_line(name: &str) -> Option<Line> {
+    match name {
+        "dtr" => Some(Line::Dtr),
+        "rts" => Some(Line::Rts),
+        _ => None,
+    }
+}
+
 struct Shared {
     player: Player,
     port: Box<dyn SerialPort>,
-    line: Line,
+    key_line: Line,
+    ptt_line: Option<Line>,
     invert: bool,
     wpm: f64,
     busy: bool,
 }
 
 impl Shared {
-    fn key(&mut self, on: bool) {
+    fn set_line(&mut self, line: Line, on: bool) {
         let level = if self.invert { !on } else { on };
-        let _ = match self.line {
+        let _ = match line {
             Line::Dtr => self.port.write_data_terminal_ready(level),
             Line::Rts => self.port.write_request_to_send(level),
         };
+    }
+
+    fn key(&mut self, on: bool) {
+        self.set_line(self.key_line, on);
+    }
+
+    fn ptt(&mut self, on: bool) {
+        if let Some(line) = self.ptt_line {
+            self.set_line(line, on);
+        }
     }
 
     fn reset(&mut self) {
         self.player = Player::new(self.wpm);
         self.busy = false;
         self.key(false);
+        self.ptt(false);
     }
 }
 
@@ -250,6 +275,7 @@ fn handle_line(line: &str, shared: &Arc<Mutex<Shared>>, rig: &RigPort) -> String
     }
     s.player.set_code(&code);
     s.busy = true;
+    s.ptt(true);
     "OK".into()
 }
 
@@ -287,6 +313,7 @@ fn tick_loop(shared: Arc<Mutex<Shared>>) {
             if s.busy && s.player.state() == &State::Idle {
                 s.busy = false;
                 s.key(false);
+                s.ptt(false);
             }
         }
         thread::sleep(Duration::from_micros(200));
@@ -296,12 +323,23 @@ fn tick_loop(shared: Arc<Mutex<Shared>>) {
 fn main() {
     let cli = Cli::parse();
 
-    let line = match cli.line.as_str() {
-        "dtr" => Line::Dtr,
-        "rts" => Line::Rts,
-        other => {
-            eprintln!("unknown --line {other} (expected dtr or rts)");
+    let key_line = match parse_line(&cli.line) {
+        Some(l) => l,
+        None => {
+            eprintln!("unknown --line {} (expected dtr or rts)", cli.line);
             std::process::exit(1);
+        }
+    };
+
+    let ptt_line = if cli.ptt_line == "off" || cli.ptt_line == "none" {
+        None
+    } else {
+        match parse_line(&cli.ptt_line) {
+            Some(l) => Some(l),
+            None => {
+                eprintln!("unknown --ptt-line {} (expected rts, dtr, or off)", cli.ptt_line);
+                std::process::exit(1);
+            }
         }
     };
 
@@ -334,7 +372,8 @@ fn main() {
     let shared = Arc::new(Mutex::new(Shared {
         player: Player::new(cli.wpm),
         port,
-        line,
+        key_line,
+        ptt_line,
         invert: cli.invert,
         wpm: cli.wpm,
         busy: false,
@@ -363,8 +402,10 @@ fn main() {
     };
     let _ = listener.set_nonblocking(true);
     println!(
-        "radio-server listening on {addr}, keying {} ({}), rig CAT on {}",
-        cli.serial, cli.line, cli.rig_device
+        "radio-server listening on {addr}, key {} / ptt {}, rig CAT on {}",
+        cli.line,
+        cli.ptt_line,
+        cli.rig_device
     );
 
     loop {

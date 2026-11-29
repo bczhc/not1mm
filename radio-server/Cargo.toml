@@ -6,5 +6,5 @@ edition = "2021"
 [dependencies]
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3"
-keyer-lib = { path = "../cw-keyer/keyer-lib" }
+keyer-lib = { git = "ssh://git@github.com/bczhc/cw-keyer.git", rev = "3108ad995286f9c9764daf8723a363fdc6e47499" }
 serialport = "4"

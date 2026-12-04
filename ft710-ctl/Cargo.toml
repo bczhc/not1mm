@@ -1,0 +1,25 @@
+[package]
+name = "ft710-ctl"
+version = "0.1.0"
+edition = "2021"
+description = "Yaesu FT-710 TCP CW keyer + CAT daemon and live TUI Morse keyer"
+
+[lib]
+name = "ft710_ctl"
+path = "src/lib.rs"
+
+[[bin]]
+name = "server"
+path = "src/bin/server.rs"
+
+[[bin]]
+name = "morse-keyer"
+path = "src/bin/morse-keyer.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+crossterm = "0.28"
+ctrlc = "3"
+keyer-lib = { git = "ssh://git@github.com/bczhc/cw-keyer.git", rev = "3108ad995286f9c9764daf8723a363fdc6e47499" }
+ratatui = "0.29"
+serialport = "4"

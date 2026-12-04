@@ -3922,7 +3922,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         if self.pref.get("useradioserver", False) is True:
             logger.debug(
-                "Using radio-server: %s",
+                "Using ft710-ctl server: %s",
                 f"{self.pref.get('CAT_ip')} {self.pref.get('CAT_port')}",
             )
             self.rig_control = Radio(

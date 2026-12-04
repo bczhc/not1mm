@@ -1,0 +1,299 @@
+//! Non-blocking, auto-reconnecting TCP client for `ft710-ctl` `server`.
+
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use crate::protocol::{format_wpm, ServerEvent};
+
+/// Commands sent from UI/caller to the background client thread.
+#[derive(Debug, Clone)]
+pub enum ClientRequest {
+    Push(String),
+    Pop,
+    SetWpm(f64),
+    Abort,
+    Shutdown,
+}
+
+/// Notifications pushed from the background client thread to the UI/caller.
+#[derive(Debug, Clone)]
+pub enum ClientNotice {
+    Connected,
+    Disconnected(String),
+    Event(ServerEvent),
+    RigFreq(String),
+    RigMode(String),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PendingReply {
+    Ignore,
+    Freq,
+    Mode,
+}
+
+/// Handle to the background `server` TCP connection.
+pub struct ServerClient {
+    req_tx: Sender<ClientRequest>,
+    notice_rx: Receiver<ClientNotice>,
+}
+
+impl ServerClient {
+    /// Spawn a background client that connects to `addr:port`, subscribes to live events,
+    /// polls rig frequency/mode periodically, and automatically reconnects on disconnect.
+    pub fn spawn(addr: String, port: u16, initial_wpm: Option<f64>) -> Self {
+        let (req_tx, req_rx) = mpsc::channel();
+        let (notice_tx, notice_rx) = mpsc::channel();
+
+        thread::spawn(move || {
+            connection_loop(&addr, port, initial_wpm, req_rx, notice_tx);
+        });
+
+        Self { req_tx, notice_rx }
+    }
+
+    pub fn push(&self, text: impl Into<String>) {
+        let _ = self.req_tx.send(ClientRequest::Push(text.into()));
+    }
+
+    pub fn pop(&self) {
+        let _ = self.req_tx.send(ClientRequest::Pop);
+    }
+
+    pub fn set_wpm(&self, wpm: f64) {
+        let _ = self.req_tx.send(ClientRequest::SetWpm(wpm));
+    }
+
+    pub fn abort(&self) {
+        let _ = self.req_tx.send(ClientRequest::Abort);
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.req_tx.send(ClientRequest::Shutdown);
+    }
+
+    pub fn try_recv(&self) -> Option<ClientNotice> {
+        self.notice_rx.try_recv().ok()
+    }
+}
+
+fn resolve_addr(addr: &str, port: u16) -> Result<SocketAddr, String> {
+    (addr, port)
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())?
+        .next()
+        .ok_or_else(|| format!("could not resolve {addr}:{port}"))
+}
+
+fn connection_loop(
+    addr: &str,
+    port: u16,
+    mut initial_wpm: Option<f64>,
+    req_rx: Receiver<ClientRequest>,
+    notice_tx: Sender<ClientNotice>,
+) {
+    loop {
+        // Drain any pending shutdown before attempting to connect.
+        while let Ok(req) = req_rx.try_recv() {
+            if matches!(req, ClientRequest::Shutdown) {
+                return;
+            }
+        }
+
+        let sock_addr = match resolve_addr(addr, port) {
+            Ok(a) => a,
+            Err(e) => {
+                let _ = notice_tx.send(ClientNotice::Disconnected(e));
+                if wait_or_shutdown(&req_rx, Duration::from_secs(1)) {
+                    return;
+                }
+                continue;
+            }
+        };
+
+        let stream = match TcpStream::connect_timeout(&sock_addr, Duration::from_secs(2)) {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = notice_tx.send(ClientNotice::Disconnected(e.to_string()));
+                if wait_or_shutdown(&req_rx, Duration::from_secs(1)) {
+                    return;
+                }
+                continue;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+
+        let reader_stream = match stream.try_clone() {
+            Ok(s) => s,
+            Err(e) => {
+                let _ = notice_tx.send(ClientNotice::Disconnected(e.to_string()));
+                if wait_or_shutdown(&req_rx, Duration::from_secs(1)) {
+                    return;
+                }
+                continue;
+            }
+        };
+
+        let mut writer = stream;
+        let pending = Arc::new(Mutex::new(VecDeque::<PendingReply>::new()));
+        let (closed_tx, closed_rx) = mpsc::channel::<String>();
+
+        {
+            let pending = Arc::clone(&pending);
+            let notice_tx = notice_tx.clone();
+            thread::spawn(move || {
+                reader_loop(reader_stream, pending, notice_tx, closed_tx);
+            });
+        }
+
+        // Subscribe immediately to receive snapshot (!wpm, !tx, !key, !buf) and live updates.
+        let send_line = |w: &mut TcpStream, line: &str, kind: PendingReply| -> std::io::Result<()> {
+            pending.lock().unwrap().push_back(kind);
+            writeln!(w, "{line}")?;
+            w.flush()
+        };
+
+        if let Err(e) = send_line(&mut writer, "\\subscribe", PendingReply::Ignore) {
+            let _ = notice_tx.send(ClientNotice::Disconnected(e.to_string()));
+            if wait_or_shutdown(&req_rx, Duration::from_secs(1)) {
+                return;
+            }
+            continue;
+        }
+
+        if let Some(wpm) = initial_wpm.take() {
+            let _ = send_line(
+                &mut writer,
+                &format!("\\wpm {}", format_wpm(wpm)),
+                PendingReply::Ignore,
+            );
+        }
+
+        let _ = send_line(&mut writer, "\\freq", PendingReply::Freq);
+        let _ = send_line(&mut writer, "\\mode", PendingReply::Mode);
+        let _ = notice_tx.send(ClientNotice::Connected);
+
+        let mut last_rig_poll = Instant::now();
+
+        loop {
+            if let Ok(reason) = closed_rx.try_recv() {
+                let _ = notice_tx.send(ClientNotice::Disconnected(reason));
+                break;
+            }
+
+            match req_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(ClientRequest::Push(text)) => {
+                    if let Err(e) = send_line(&mut writer, &format!("\\push {text}"), PendingReply::Ignore) {
+                        let _ = notice_tx.send(ClientNotice::Disconnected(e.to_string()));
+                        break;
+                    }
+                }
+                Ok(ClientRequest::Pop) => {
+                    if let Err(e) = send_line(&mut writer, "\\pop", PendingReply::Ignore) {
+                        let _ = notice_tx.send(ClientNotice::Disconnected(e.to_string()));
+                        break;
+                    }
+                }
+                Ok(ClientRequest::SetWpm(wpm)) => {
+                    if let Err(e) = send_line(
+                        &mut writer,
+                        &format!("\\wpm {}", format_wpm(wpm)),
+                        PendingReply::Ignore,
+                    ) {
+                        let _ = notice_tx.send(ClientNotice::Disconnected(e.to_string()));
+                        break;
+                    }
+                }
+                Ok(ClientRequest::Abort) => {
+                    if let Err(e) = send_line(&mut writer, "\\abort", PendingReply::Ignore) {
+                        let _ = notice_tx.send(ClientNotice::Disconnected(e.to_string()));
+                        break;
+                    }
+                }
+                Ok(ClientRequest::Shutdown) => {
+                    let _ = writer.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = writer.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+            }
+
+            if last_rig_poll.elapsed() >= Duration::from_secs(1) {
+                last_rig_poll = Instant::now();
+                if send_line(&mut writer, "\\freq", PendingReply::Freq).is_err()
+                    || send_line(&mut writer, "\\mode", PendingReply::Mode).is_err()
+                {
+                    let _ = notice_tx.send(ClientNotice::Disconnected("write failed".into()));
+                    break;
+                }
+            }
+        }
+
+        if wait_or_shutdown(&req_rx, Duration::from_secs(1)) {
+            return;
+        }
+    }
+}
+
+fn reader_loop(
+    stream: TcpStream,
+    pending: Arc<Mutex<VecDeque<PendingReply>>>,
+    notice_tx: Sender<ClientNotice>,
+    closed_tx: Sender<String>,
+) {
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => {
+                let _ = closed_tx.send("server closed connection".into());
+                break;
+            }
+            Err(e) => {
+                let _ = closed_tx.send(e.to_string());
+                break;
+            }
+            Ok(_) => {}
+        }
+
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.starts_with('!') {
+            if let Some(ev) = ServerEvent::parse(trimmed) {
+                let _ = notice_tx.send(ClientNotice::Event(ev));
+            }
+            continue;
+        }
+
+        let kind = pending.lock().unwrap().pop_front().unwrap_or(PendingReply::Ignore);
+        match kind {
+            PendingReply::Ignore => {}
+            PendingReply::Freq => {
+                let _ = notice_tx.send(ClientNotice::RigFreq(trimmed.to_string()));
+            }
+            PendingReply::Mode => {
+                let _ = notice_tx.send(ClientNotice::RigMode(trimmed.to_string()));
+            }
+        }
+    }
+}
+
+fn wait_or_shutdown(req_rx: &Receiver<ClientRequest>, dur: Duration) -> bool {
+    let deadline = Instant::now() + dur;
+    while Instant::now() < deadline {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        match req_rx.recv_timeout(rem.min(Duration::from_millis(50))) {
+            Ok(ClientRequest::Shutdown) | Err(mpsc::RecvTimeoutError::Disconnected) => return true,
+            Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    false
+}

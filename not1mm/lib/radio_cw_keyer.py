@@ -1,7 +1,7 @@
 """
-radio-server client (keying + rig frequency).
+ft710-ctl server client (keying + rig frequency).
 
-Talks to the radio-server daemon (a pure-Rust TCP keyer + rig CAT daemon) over TCP.
+Talks to the ft710-ctl `server` daemon (a pure-Rust TCP keyer + rig CAT daemon) over TCP.
 
 Protocol (newline-terminated):
     <text>    -> send Morse; replies "OK" or "BUSY" (dropped while busy)
@@ -20,7 +20,7 @@ logger = logging.getLogger("radio_cw_keyer")
 
 
 class RadioCwKeyer:
-    """Minimal TCP client for the radio-server daemon."""
+    """Minimal TCP client for the ft710-ctl server daemon."""
 
     def __init__(self, host: str = "127.0.0.1", port: int = 6789) -> None:
         self.host = host

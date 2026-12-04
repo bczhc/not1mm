@@ -1,7 +1,7 @@
 """
-CAT control via the radio-server daemon (pure-Rust keyer + rig CAT).
+CAT control via the ft710-ctl `server` daemon (pure-Rust keyer + rig CAT).
 
-The rig frequency/mode comes from radio-server's own CAT handling, so no
+The rig frequency/mode comes from ft710-ctl server's own CAT handling, so no
 flrig / rigctl / rigctld is needed.
 """
 
@@ -17,7 +17,7 @@ logger = logging.getLogger("cat_radioserver")
 
 
 class RadioServerCAT(CAT):
-    """CAT control via radio-server."""
+    """CAT control via ft710-ctl server."""
 
     def __init__(self, host: str, port: int) -> None:
         super().__init__(host, port)

@@ -195,6 +195,11 @@
      </item>
      <item>
       <property name="text">
+       <string>GENERAL CONTEST</string>
+      </property>
+     </item>
+     <item>
+      <property name="text">
        <string>10 10 FALL CW</string>
       </property>
      </item>

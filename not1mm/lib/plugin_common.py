@@ -241,7 +241,7 @@ def gen_adif(self, cabrillo_name: str, contest_id=""):
                                 end="\r\n",
                                 file=file_descriptor,
                             )
-                    elif sentnr != "0":
+                    elif sentnr and sentnr != "0":
                         print(
                             f"<STX_STRING:{len(sentnr)}>{sentnr}",
                             end="\r\n",
@@ -299,7 +299,7 @@ def gen_adif(self, cabrillo_name: str, contest_id=""):
                                 end="\r\n",
                                 file=file_descriptor,
                             )
-                    elif rcvnr != "0":
+                    elif rcvnr and rcvnr != "0":
                         print(
                             f"<SRX_STRING:{len(rcvnr)}>{rcvnr}",
                             end="\r\n",

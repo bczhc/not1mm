@@ -220,6 +220,11 @@
      </item>
      <item>
       <property name="text">
+       <string>9A DX</string>
+      </property>
+     </item>
+     <item>
+      <property name="text">
        <string>AADX CW</string>
       </property>
      </item>

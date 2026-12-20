@@ -4402,7 +4402,11 @@ class MainWindow(QtWidgets.QMainWindow):
                     self.contest, "check_call_history"
                 ):
                     self.contest.check_call_history(self)
-                if "CQ WW" in self.contest.name or "IARU HF" in self.contest.name:
+                if (
+                    "CQ WW" in self.contest.name
+                    or "IARU HF" in self.contest.name
+                    or "9A DX" in self.contest.name
+                ):
                     self.contest.prefill(self)
             return
         cmd = {}
@@ -4593,7 +4597,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.rotator_window.set_requested_azimuth(float(heading))
             self.contact["CountryPrefix"] = primary_pfx
             self.contact["ZN"] = int(cq)
-            if self.contest and self.contest.name in ("IARU HF", "LZ DX"):
+            if self.contest and self.contest.name in ("IARU HF", "LZ DX", "9A DX"):
                 self.contact["ZN"] = int(itu)
             self.contact["Continent"] = continent
             self.dx_entity.setText(
@@ -4617,6 +4621,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 and self.contest
                 and "CQ WW" not in self.contest.name
                 and "IARU HF" not in self.contest.name
+                and "9A DX" not in self.contest.name
             ):
                 self.contest.prefill(self)
 

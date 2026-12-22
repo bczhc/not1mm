@@ -9,6 +9,7 @@ Pure-Rust CW keyer & Yaesu FT-710 CAT control toolkit.
   - **Live keyboard keying** (characters transmit immediately and drain from the input buffer as each finishes),
   - **Pico paddle interface** (`cw-keyer/interface/pico`, auto-detected via USB `c0de:cafe`, using `keyer-lib`'s two-stage debouncer and Ultimatic / Iambic-B / Iambic-A / Straight keyer),
   - **Low-latency PC sidetone** (`cpal` click-free sine wave for both paddle and keyboard keying).
+- **`rig-audio`**: Standalone ultra-low-latency PipeWire/PulseAudio pass-through & 700 Hz CW Squelch TUI for FT-710 receiver audio (no dependency on `server`). Features an AGC-invariant 5-bin spectral purity detector (`Purity ±60Hz` / `Narrow 1-bin` / `Level dBFS`) with group-delay lookahead (~12.7 ms, zero clipped first dit), interactive threshold slider (keyboard + mouse), smooth click-free audio gate, and live bypass.
 
 ## Quick Start
 
@@ -26,7 +27,24 @@ cargo build --release
 
 # Optional: also show live paddle dit/dah & decoded characters in the Sent panel
 ./target/release/morse-keyer --decode-paddle
+# 3. Launch the standalone CW Squelch audio pass-through TUI (independent of server)
+./target/release/rig-audio
 ```
+
+## `rig-audio` Controls (CW Squelch TUI)
+
+| Input | Action |
+|---|---|
+| `←` / `→` or `↑` / `↓` | Adjust squelch threshold (`±1%` in Purity/Narrow, `±0.5` dB in Level) |
+| `Shift+↑/↓` or `PgUp`/`PgDn` | Coarse threshold (`±5%` / `±2.0` dB) |
+| Mouse click / drag / scroll on bar | Set squelch threshold directly |
+| `Shift+←` / `Shift+→` | Adjust CW pitch (`±10` Hz, default `700` Hz) |
+| `[` / `]` | Adjust squelch hang time (`±50` ms, default `400` ms) |
+| `Tab` | Switch mode (`Purity ±60Hz` / `Narrow 1-bin` / `Level dBFS`) |
+| `Space` | Toggle bypass (raw pass-through A/B compare) |
+| `m` | Toggle closed floor (`-∞ dB` full mute / `-20 dB` soft dim) |
+| `+` / `-` | Adjust output gain |
+| `q` / `Esc` / `Ctrl+C` | Quit |
 
 ## `morse-keyer` Controls
 

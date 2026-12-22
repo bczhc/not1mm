@@ -7,3 +7,4 @@ pub mod morse;
 pub mod paddle;
 pub mod protocol;
 pub mod rig;
+pub mod squelch;

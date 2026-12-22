@@ -24,6 +24,9 @@ enum TxMode {
     Stream,
 }
 
+/// Default PTT hold time (microseconds) after manual `\key 0` before releasing PTT back to RX.
+pub const DEFAULT_MANUAL_PTT_HANG_US: u64 = 500_000;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Idle,
@@ -31,6 +34,10 @@ enum Phase {
     InterCharGap { start: u64, until: u64 },
     WordSpace { until: u64 },
     StreamTail { start: u64, until: u64 },
+    /// Direct manual keying active (`\key 1`): PTT and carrier are both ON.
+    ManualKeyDown,
+    /// PTT hold tail after `\key 0`: carrier OFF, PTT stays ON until `until` expires.
+    ManualTail { until: Option<u64> },
 }
 
 /// Returned by `KeyerEngine::send_batch` when a transmission is already active.
@@ -53,6 +60,7 @@ pub struct EngineDelta {
 pub struct KeyerEngine {
     player: Player,
     wpm: f64,
+    manual_ptt_hang_us: u64,
     mode: TxMode,
     phase: Phase,
     current: Option<char>,
@@ -63,9 +71,14 @@ pub struct KeyerEngine {
 
 impl KeyerEngine {
     pub fn new(wpm: f64) -> Self {
+        Self::with_manual_ptt_hang(wpm, DEFAULT_MANUAL_PTT_HANG_US)
+    }
+
+    pub fn with_manual_ptt_hang(wpm: f64, manual_ptt_hang_us: u64) -> Self {
         Self {
             player: Player::new(wpm),
             wpm,
+            manual_ptt_hang_us,
             mode: TxMode::Batch,
             phase: Phase::Idle,
             current: None,
@@ -167,6 +180,43 @@ impl KeyerEngine {
             delta.tx_changed = Some(false);
         }
         Some(delta)
+    }
+
+    /// Direct manual CW keying (`\key 1` / `\key 0`) for physical paddles / external keyers.
+    ///
+    /// - `on = true`: interrupts any automated batch/stream message (break-in priority),
+    ///   turns PTT + carrier ON immediately.
+    /// - `on = false`: turns carrier OFF immediately and holds PTT for `manual_ptt_hang_us`
+    ///   so continuous manual keying never chatters the PTT relay.
+    pub fn manual_key(&mut self, on: bool) -> EngineDelta {
+        let mut delta = EngineDelta::default();
+
+        if on {
+            let had_buf = self.current.is_some() || !self.queue.is_empty();
+            if had_buf {
+                self.player = Player::new(self.wpm);
+                self.current = None;
+                self.queue.clear();
+                delta.buffer_changed = true;
+            }
+            self.phase = Phase::ManualKeyDown;
+            if !self.tx_active {
+                self.tx_active = true;
+                delta.tx_changed = Some(true);
+            }
+            if !self.key_down {
+                self.key_down = true;
+                delta.key_changed = Some(true);
+            }
+        } else if self.phase == Phase::ManualKeyDown {
+            self.phase = Phase::ManualTail { until: None };
+            if self.key_down {
+                self.key_down = false;
+                delta.key_changed = Some(false);
+            }
+        }
+
+        delta
     }
 
     /// Immediately stop keying, clear the buffer, and release key + PTT.
@@ -299,6 +349,33 @@ impl KeyerEngine {
                             self.start_char(ch, now_us, &mut delta);
                         }
                         None => self.finish_tx(&mut delta),
+                    }
+                }
+            }
+            Phase::ManualKeyDown => {
+                // Held until `\key 0` or `\abort`.
+            }
+            Phase::ManualTail { until } => {
+                if !self.queue.is_empty() {
+                    // User started typing during paddle PTT hang: transition cleanly to keying.
+                    while self.queue.front() == Some(&' ') {
+                        self.queue.pop_front();
+                        delta.buffer_changed = true;
+                    }
+                    if let Some(ch) = self.queue.pop_front() {
+                        self.start_char(ch, now_us, &mut delta);
+                    }
+                } else {
+                    match until {
+                        None => {
+                            self.phase = Phase::ManualTail {
+                                until: Some(now_us + self.manual_ptt_hang_us),
+                            };
+                        }
+                        Some(end) if now_us >= end => {
+                            self.finish_tx(&mut delta);
+                        }
+                        Some(_) => {}
                     }
                 }
             }
@@ -537,5 +614,42 @@ mod tests {
         assert!(!eng.is_busy());
         assert!(!eng.is_key_down());
         assert_eq!(eng.buffer(), "");
+    }
+
+    #[test]
+    fn manual_key_break_in_and_ptt_hang() {
+        let mut eng = KeyerEngine::with_manual_ptt_hang(20.0, 200_000);
+        eng.push_stream("CQ DE");
+        eng.tick(0);
+        assert_eq!(eng.buffer(), "CQ DE");
+
+        // Paddle press interrupts automated buffer immediately
+        let d = eng.manual_key(true);
+        assert!(d.buffer_changed);
+        assert_eq!(eng.buffer(), "");
+        assert!(eng.is_key_down());
+        assert!(eng.is_busy());
+
+        // Paddle release turns key off immediately, holds PTT for 200ms
+        let d = eng.manual_key(false);
+        assert_eq!(d.key_changed, Some(false));
+        assert_eq!(d.tx_changed, None);
+        assert!(!eng.is_key_down());
+        assert!(eng.is_busy());
+
+        // Tick at 100ms: starts hang deadline at 100_000 + 200_000 = 300_000
+        let d = eng.tick(100_000);
+        assert_eq!(d.tx_changed, None);
+        assert!(eng.is_busy());
+
+        // Still held at 250ms
+        let d = eng.tick(250_000);
+        assert_eq!(d.tx_changed, None);
+        assert!(eng.is_busy());
+
+        // Released at 300ms
+        let d = eng.tick(300_000);
+        assert_eq!(d.tx_changed, Some(false));
+        assert!(!eng.is_busy());
     }
 }

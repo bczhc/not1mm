@@ -28,6 +28,8 @@ pub enum Command {
     Pop,
     /// `\buf` -> `BUF <text>` (current transmit buffer: active + queued)
     GetBuf,
+    /// `\key <0|1>` -> `OK` | `ERR` (direct real-time CW key down/up for paddle/external keyer)
+    ManualKey(bool),
     /// `\subscribe` -> `OK` followed by async `!` events
     Subscribe,
     /// `\unsubscribe` -> `OK`
@@ -87,6 +89,16 @@ impl Command {
         }
         if lower == "\\unsubscribe" {
             return Self::Unsubscribe;
+        }
+        if let Some(rest) = lower.strip_prefix("\\key") {
+            if !rest.starts_with(char::is_whitespace) {
+                return Self::Invalid;
+            }
+            return match rest.trim() {
+                "1" | "on" | "down" => Self::ManualKey(true),
+                "0" | "off" | "up" => Self::ManualKey(false),
+                _ => Self::Invalid,
+            };
         }
         if let Some(rest) = lower.strip_prefix("\\wpm") {
             if rest.is_empty() {
@@ -229,6 +241,10 @@ mod tests {
         assert_eq!(Command::parse("\\buf\n"), Command::GetBuf);
         assert_eq!(Command::parse("\\subscribe\n"), Command::Subscribe);
         assert_eq!(Command::parse("\\unsubscribe\n"), Command::Unsubscribe);
+        assert_eq!(Command::parse("\\key 1\n"), Command::ManualKey(true));
+        assert_eq!(Command::parse("\\key 0\n"), Command::ManualKey(false));
+        assert_eq!(Command::parse("\\key 2\n"), Command::Invalid);
+        assert_eq!(Command::parse("\\key\n"), Command::Invalid);
         assert_eq!(Command::parse("\\unknown\n"), Command::Invalid);
 
         // \push must preserve spaces!

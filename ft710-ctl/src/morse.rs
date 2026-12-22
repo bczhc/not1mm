@@ -60,6 +60,65 @@ pub fn morse_code(ch: char) -> Option<&'static str> {
     })
 }
 
+/// Decode a dot/dash Morse sequence (e.g. `"-.-."`) back into its character (`Some('C')`).
+pub fn decode_morse(code: &str) -> Option<char> {
+    Some(match code {
+        ".-" => 'A',
+        "-..." => 'B',
+        "-.-." => 'C',
+        "-.." => 'D',
+        "." => 'E',
+        "..-." => 'F',
+        "--." => 'G',
+        "...." => 'H',
+        ".." => 'I',
+        ".---" => 'J',
+        "-.-" => 'K',
+        ".-.." => 'L',
+        "--" => 'M',
+        "-." => 'N',
+        "---" => 'O',
+        ".--." => 'P',
+        "--.-" => 'Q',
+        ".-." => 'R',
+        "..." => 'S',
+        "-" => 'T',
+        "..-" => 'U',
+        "...-" => 'V',
+        ".--" => 'W',
+        "-..-" => 'X',
+        "-.--" => 'Y',
+        "--.." => 'Z',
+        "-----" => '0',
+        ".----" => '1',
+        "..---" => '2',
+        "...--" => '3',
+        "....-" => '4',
+        "....." => '5',
+        "-...." => '6',
+        "--..." => '7',
+        "---.." => '8',
+        "----." => '9',
+        ".-.-.-" => '.',
+        "--..--" => ',',
+        "..--.." => '?',
+        "-..-." => '/',
+        ".--.-." => '@',
+        "-...-" => '=',
+        "-.--." => '(',
+        "-.--.-" => ')',
+        "-....-" => '-',
+        ".-.-." => '+',
+        "---..." => ':',
+        "-.-.-." => ';',
+        ".-..-." => '"',
+        ".----." => '\'',
+        "-.-.--" => '!',
+        ".-..." => '&',
+        _ => return None,
+    })
+}
+
 /// Normalize a single character for Morse transmission.
 /// Returns `Some(' ')` for whitespace, `Some(UPPER)` for supported Morse chars, `None` otherwise.
 pub fn normalize_char(ch: char) -> Option<char> {
@@ -116,6 +175,9 @@ mod tests {
         assert_eq!(morse_code('7'), Some("--..."));
         assert_eq!(morse_code('/'), Some("-..-."));
         assert_eq!(morse_code('$'), None);
+        assert_eq!(decode_morse("-.-."), Some('C'));
+        assert_eq!(decode_morse("--.-"), Some('Q'));
+        assert_eq!(decode_morse("........"), None);
     }
 
     #[test]

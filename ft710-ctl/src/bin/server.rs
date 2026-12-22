@@ -75,6 +75,10 @@ struct Cli {
     #[arg(long)]
     no_rig: bool,
 
+    /// PTT hold time in ms after manual `\key 0` before returning to RX
+    #[arg(long, default_value_t = 500)]
+    ptt_hang_ms: u64,
+
     /// Log all API traffic, push events, and radio serial (CAT + DTR/RTS) activity
     #[arg(short, long)]
     verbose: bool,
@@ -212,6 +216,7 @@ impl KeyerHardware {
 struct ServerState {
     engine: KeyerEngine,
     hw: KeyerHardware,
+    manual_key_owner: Option<u64>,
 }
 
 /// Broadcasts async `!` events to `\subscribe`d clients without blocking `tick_loop`.
@@ -308,6 +313,7 @@ fn handle_command(
         }
         Command::Abort => {
             let mut s = state.lock().unwrap();
+            s.manual_key_owner = None;
             let delta = s.engine.abort();
             let key_handled = delta.key_changed.is_some();
             let tx_handled = delta.tx_changed.is_some();
@@ -382,6 +388,14 @@ fn handle_command(
             let buf = state.lock().unwrap().engine.buffer();
             let _ = client_tx.send(format_buf_reply(&buf));
         }
+        Command::ManualKey(on) => {
+            let mut s = state.lock().unwrap();
+            s.manual_key_owner = if on { Some(client_id) } else { None };
+            let delta = s.engine.manual_key(on);
+            apply_delta_locked(&mut s, hub, delta);
+            drop(s);
+            let _ = client_tx.send("OK".to_string());
+        }
         Command::Subscribe => {
             let s = state.lock().unwrap();
             let snapshot = [
@@ -452,6 +466,28 @@ fn handle_client(
             Ok(_) => {}
         }
         handle_command(&line, client_id, &client_tx, &state, &hub, &rig, logger);
+    }
+
+    // Safety watchdog: if this client disconnected while holding `\key 1`, release key + PTT immediately.
+    {
+        let mut s = state.lock().unwrap();
+        if s.manual_key_owner == Some(client_id) {
+            s.manual_key_owner = None;
+            logger.log(
+                &format!("tcp #{client_id}"),
+                format_args!("disconnected while holding manual key; aborting TX"),
+            );
+            let delta = s.engine.abort();
+            let key_handled = delta.key_changed.is_some();
+            let tx_handled = delta.tx_changed.is_some();
+            apply_delta_locked(&mut s, &hub, delta);
+            if !key_handled {
+                s.hw.key(false);
+            }
+            if !tx_handled {
+                s.hw.ptt(false);
+            }
+        }
     }
 
     hub.lock().unwrap().unsubscribe(client_id);
@@ -537,7 +573,7 @@ fn main() {
     }));
 
     let state = Arc::new(Mutex::new(ServerState {
-        engine: KeyerEngine::new(cli.wpm),
+        engine: KeyerEngine::with_manual_ptt_hang(cli.wpm, cli.ptt_hang_ms.saturating_mul(1_000)),
         hw: KeyerHardware {
             port,
             key_line,
@@ -545,6 +581,7 @@ fn main() {
             invert: cli.invert,
             logger,
         },
+        manual_key_owner: None,
     }));
     let hub = Arc::new(Mutex::new(EventHub::default()));
     let running = Arc::new(AtomicBool::new(true));

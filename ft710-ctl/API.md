@@ -153,6 +153,25 @@ Immediately stop keying, clear the entire transmit buffer, and release both key 
 < OK
 ```
 
+#### `\key <0|1>`
+Directly control the CW carrier line in real time (used by physical paddles / external keyers such as `morse-keyer` + Pico paddle interface).
+
+- **Accepted arguments**: `1` / `on` / `down` (key down); `0` / `off` / `up` (key up).
+- **Behavior**:
+  - `\key 1`: Immediately interrupts any automated batch/stream buffer (break-in priority), asserts PTT (RTS) and carrier (DTR), and broadcasts `!tx 1` / `!key 1`.
+  - `\key 0`: Immediately releases carrier (DTR) and holds PTT (RTS) for `--ptt-hang-ms` (default `500` ms) so manual keying never chatters the relay between dits/dahs/words.
+  - **Disconnect watchdog**: If the client holding `\key 1` disconnects unexpectedly, `server` immediately aborts and releases both DTR and RTS.
+- **Replies**:
+  - `OK` — applied.
+  - `ERR` — invalid argument.
+
+```text
+> \key 1
+< OK
+> \key 0
+< OK
+```
+
 ---
 
 ### 2.4 Rig CAT Queries (FT-710)
@@ -280,5 +299,6 @@ server [OPTIONS]
   --rig-device <PATH>    Rig CAT serial device [default: /dev/ttyUSB0]
   --rig-baud <BAUD>      Rig CAT serial baud rate [default: 38400]
   --no-rig               Disable rig CAT control
+  --ptt-hang-ms <MS>     PTT hold time in ms after manual `\key 0` [default: 500]
   -v, --verbose          Log all API traffic, push events, and radio serial (CAT + DTR/RTS) activity
 ```

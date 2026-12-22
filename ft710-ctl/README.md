@@ -4,8 +4,11 @@ Pure-Rust CW keyer & Yaesu FT-710 CAT control toolkit.
 
 ## Binaries
 
-- **`server`**: TCP CW keyer (serial DTR key + RTS PTT) and FT-710 CAT daemon (`FA;` / `MD0;`). Replaces `flrig` / `rigctld` for `not1mm` and also serves live streaming keyer clients.
-- **`morse-keyer`**: Real-time TUI keyboard CW keyer that connects to `server`. Characters transmit immediately as you type and are removed from the input buffer as each character finishes keying.
+- **`server`**: TCP CW keyer (serial DTR key + RTS PTT) and FT-710 CAT daemon (`FA;` / `MD0;`). Replaces `flrig` / `rigctld` for `not1mm` and serves both live keyboard streaming and direct real-time paddle keying (`\key 0|1`).
+- **`morse-keyer`**: Real-time TUI CW keyer combining:
+  - **Live keyboard keying** (characters transmit immediately and drain from the input buffer as each finishes),
+  - **Pico paddle interface** (`cw-keyer/interface/pico`, auto-detected via USB `c0de:cafe`, using `keyer-lib`'s two-stage debouncer and Ultimatic / Iambic-B / Iambic-A / Straight keyer),
+  - **Low-latency PC sidetone** (`cpal` click-free sine wave for both paddle and keyboard keying).
 
 ## Quick Start
 
@@ -16,22 +19,29 @@ cargo build --release
 ./target/release/server
 
 # Or run without touching serial hardware (practice / testing):
-./target/release/server --dry-run --no-rig
+./target/release/server --dry-run --no-rig -v
 
-# 2. Launch the TUI live keyboard keyer
+# 2. Launch the TUI keyer (auto-detects Pico paddle + plays 700 Hz PC sidetone)
 ./target/release/morse-keyer
+
+# Optional: also show live paddle dit/dah & decoded characters in the Sent panel
+./target/release/morse-keyer --decode-paddle
 ```
 
 ## `morse-keyer` Controls
 
 | Key | Action |
 |---|---|
-| `A-Z`, `0-9`, punctuation, `Space` | Type into buffer & key live |
-| `Up` / `Down` | Adjust speed (`±1` WPM) |
+| `A-Z`, `0-9`, punctuation, `Space` | Type into keyboard buffer & key live |
+| Physical Pico paddle | Real-time keying (interrupts keyboard buffer); pass `--decode-paddle` to also show live decode |
+| `Up` / `Down` | Adjust speed (`±1` WPM) for both paddle & keyboard |
 | `PageUp` / `PageDown` | Adjust speed (`±5` WPM) |
-| `Backspace` | Delete last unsent queued character |
+| `Tab` | Cycle paddle keyer mode (`Ultimatic` → `Iambic-B` → `Iambic-A` → `Straight`) |
+| `Ctrl+M` | Mute / unmute PC sidetone |
+| `Ctrl+R` | Swap dit / dah paddles |
+| `Backspace` | Delete last unsent queued keyboard character |
 | `Esc` | Abort current transmission immediately |
-| `Ctrl+L` | Clear sent history |
+| `Ctrl+L` | Clear sent / decoded history |
 | `Ctrl+C` / `Ctrl+Q` | Quit |
 
 ## API Documentation

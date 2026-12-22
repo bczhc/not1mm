@@ -18,6 +18,7 @@ path = "src/bin/morse-keyer.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
+cpal = "0.15"
 crossterm = "0.28"
 ctrlc = "3"
 keyer-lib = { git = "ssh://git@github.com/bczhc/cw-keyer.git", rev = "3108ad995286f9c9764daf8723a363fdc6e47499" }

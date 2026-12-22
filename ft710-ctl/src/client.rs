@@ -16,6 +16,7 @@ pub enum ClientRequest {
     Push(String),
     Pop,
     SetWpm(f64),
+    ManualKey(bool),
     Abort,
     Shutdown,
 }
@@ -37,9 +38,41 @@ enum PendingReply {
     Mode,
 }
 
+/// Cloneable handle for sending commands to the background `server` TCP connection.
+#[derive(Clone)]
+pub struct ClientSender {
+    req_tx: Sender<ClientRequest>,
+}
+
+impl ClientSender {
+    pub fn push(&self, text: impl Into<String>) {
+        let _ = self.req_tx.send(ClientRequest::Push(text.into()));
+    }
+
+    pub fn pop(&self) {
+        let _ = self.req_tx.send(ClientRequest::Pop);
+    }
+
+    pub fn set_wpm(&self, wpm: f64) {
+        let _ = self.req_tx.send(ClientRequest::SetWpm(wpm));
+    }
+
+    pub fn manual_key(&self, on: bool) {
+        let _ = self.req_tx.send(ClientRequest::ManualKey(on));
+    }
+
+    pub fn abort(&self) {
+        let _ = self.req_tx.send(ClientRequest::Abort);
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.req_tx.send(ClientRequest::Shutdown);
+    }
+}
+
 /// Handle to the background `server` TCP connection.
 pub struct ServerClient {
-    req_tx: Sender<ClientRequest>,
+    sender: ClientSender,
     notice_rx: Receiver<ClientNotice>,
 }
 
@@ -54,27 +87,38 @@ impl ServerClient {
             connection_loop(&addr, port, initial_wpm, req_rx, notice_tx);
         });
 
-        Self { req_tx, notice_rx }
+        Self {
+            sender: ClientSender { req_tx },
+            notice_rx,
+        }
+    }
+
+    pub fn sender(&self) -> ClientSender {
+        self.sender.clone()
     }
 
     pub fn push(&self, text: impl Into<String>) {
-        let _ = self.req_tx.send(ClientRequest::Push(text.into()));
+        self.sender.push(text);
     }
 
     pub fn pop(&self) {
-        let _ = self.req_tx.send(ClientRequest::Pop);
+        self.sender.pop();
     }
 
     pub fn set_wpm(&self, wpm: f64) {
-        let _ = self.req_tx.send(ClientRequest::SetWpm(wpm));
+        self.sender.set_wpm(wpm);
+    }
+
+    pub fn manual_key(&self, on: bool) {
+        self.sender.manual_key(on);
     }
 
     pub fn abort(&self) {
-        let _ = self.req_tx.send(ClientRequest::Abort);
+        self.sender.abort();
     }
 
     pub fn shutdown(&self) {
-        let _ = self.req_tx.send(ClientRequest::Shutdown);
+        self.sender.shutdown();
     }
 
     pub fn try_recv(&self) -> Option<ClientNotice> {
@@ -205,6 +249,13 @@ fn connection_loop(
                         &format!("\\wpm {}", format_wpm(wpm)),
                         PendingReply::Ignore,
                     ) {
+                        let _ = notice_tx.send(ClientNotice::Disconnected(e.to_string()));
+                        break;
+                    }
+                }
+                Ok(ClientRequest::ManualKey(on)) => {
+                    let cmd = if on { "\\key 1" } else { "\\key 0" };
+                    if let Err(e) = send_line(&mut writer, cmd, PendingReply::Ignore) {
                         let _ = notice_tx.send(ClientNotice::Disconnected(e.to_string()));
                         break;
                     }

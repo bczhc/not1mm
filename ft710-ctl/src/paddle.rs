@@ -1,0 +1,468 @@
+//! Pico CW paddle interface reader + `keyer-lib` debouncer & iambic/ultimatic keyer.
+//!
+//! Reads raw single-byte paddle edge codes from `cw-keyer/interface/pico`:
+//! - `0x01`: dit down
+//! - `0x02`: dit up
+//! - `0x03`: dah down
+//! - `0x04`: dah up
+//!
+//! Passes raw pin state through the two-stage debouncer (`CancellationDebouncer` -> `Debouncer`)
+//! and into `keyer_lib::keyer::Keyer`, driving the PC sidetone and `server` `\key 1/0` in real time.
+
+use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use keyer_lib::debouncer::{Action, CancellationDebouncer, Debouncer};
+use keyer_lib::keyer::{KeyEvent, Keyer, KeyerMode};
+use serialport::SerialPortType;
+
+use crate::audio::SidetoneControl;
+use crate::client::ClientSender;
+use crate::morse::decode_morse;
+
+pub const PICO_USB_VID: u16 = 0xc0de;
+pub const PICO_USB_PID: u16 = 0xcafe;
+
+const CODE_DIT_ON: u8 = 0x01;
+const CODE_DIT_OFF: u8 = 0x02;
+const CODE_DAH_ON: u8 = 0x03;
+const CODE_DAH_OFF: u8 = 0x04;
+
+const KEYER_TICK: Duration = Duration::from_micros(100);
+
+/// Keyer mode wrapper with CLI parsing, display labels, and cycling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaddleMode {
+    Ultimatic,
+    IambicB,
+    IambicA,
+    Straight,
+}
+
+impl PaddleMode {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "ultimatic" => Some(Self::Ultimatic),
+            "iambic-b" | "iambicb" => Some(Self::IambicB),
+            "iambic-a" | "iambica" => Some(Self::IambicA),
+            "straight" => Some(Self::Straight),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ultimatic => "Ultimatic",
+            Self::IambicB => "Iambic-B",
+            Self::IambicA => "Iambic-A",
+            Self::Straight => "Straight",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Ultimatic => Self::IambicB,
+            Self::IambicB => Self::IambicA,
+            Self::IambicA => Self::Straight,
+            Self::Straight => Self::Ultimatic,
+        }
+    }
+
+    pub fn to_keyer_mode(self) -> KeyerMode {
+        match self {
+            Self::Ultimatic => KeyerMode::Ultimatic,
+            Self::IambicB => KeyerMode::IambicB,
+            Self::IambicA => KeyerMode::IambicA,
+            Self::Straight => KeyerMode::Straight,
+        }
+    }
+}
+
+/// Two-stage paddle debouncer matching `cw-keyer/pico`:
+/// `raw -> CancellationDebouncer (1 ms) -> Debouncer (6 ms post-up + 20 ms min hold)`.
+pub struct PaddleDebouncer {
+    cancellation: CancellationDebouncer,
+    cancellation_state: bool,
+    quirk: Debouncer,
+}
+
+impl Default for PaddleDebouncer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PaddleDebouncer {
+    pub fn new() -> Self {
+        Self {
+            cancellation: CancellationDebouncer::new(),
+            cancellation_state: false,
+            quirk: Debouncer::new(),
+        }
+    }
+
+    #[inline(always)]
+    pub fn poll(&mut self, now_us: u64, input_active: bool) -> Option<Action> {
+        if let Some(ev) = self.cancellation.poll(now_us, input_active) {
+            self.cancellation_state = matches!(ev, Action::Down);
+        }
+        self.quirk.poll(now_us, self.cancellation_state)
+    }
+}
+
+/// Notifications pushed from the paddle worker to the TUI.
+#[derive(Debug, Clone)]
+pub enum PaddleNotice {
+    Connected(String),
+    Disconnected(String),
+    /// Current in-progress Morse dots/dashes for the character being keyed.
+    Code(String),
+    /// Decoded character (or `' '` on word space) emitted by the paddle keyer.
+    Decoded(char),
+    /// Paddle key-down state changed.
+    Key(bool),
+}
+
+enum PaddleCmd {
+    UpdateConfig { wpm: f64, mode: PaddleMode },
+    SetSwap(bool),
+    Abort,
+    Shutdown,
+}
+
+/// Handle to the background Pico paddle reader + `keyer-lib` engine.
+pub struct PaddleWorker {
+    cmd_tx: Sender<PaddleCmd>,
+    notice_rx: Receiver<PaddleNotice>,
+}
+
+impl PaddleWorker {
+    /// Spawn the paddle reader + keyer threads.
+    /// `port_spec`: `None` for USB auto-detect (VID `0xc0de` / PID `0xcafe`), or `Some("/dev/ttyACM0")`.
+    pub fn spawn(
+        port_spec: Option<String>,
+        wpm: f64,
+        mode: PaddleMode,
+        swap: bool,
+        sidetone: SidetoneControl,
+        server_client: ClientSender,
+    ) -> Self {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (notice_tx, notice_rx) = mpsc::channel();
+
+        let raw_dit = Arc::new(AtomicBool::new(false));
+        let raw_dah = Arc::new(AtomicBool::new(false));
+        let swapped = Arc::new(AtomicBool::new(swap));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        // 1. Serial reader thread (handles hot-plug & reconnect cleanly)
+        {
+            let raw_dit = Arc::clone(&raw_dit);
+            let raw_dah = Arc::clone(&raw_dah);
+            let stop = Arc::clone(&stop);
+            let notice_tx = notice_tx.clone();
+            thread::spawn(move || {
+                serial_reader_loop(port_spec, raw_dit, raw_dah, stop, notice_tx);
+            });
+        }
+
+        // 2. 100us real-time debounce + keyer-lib state machine thread
+        thread::spawn(move || {
+            keyer_loop(
+                wpm,
+                mode,
+                raw_dit,
+                raw_dah,
+                swapped,
+                stop,
+                cmd_rx,
+                notice_tx,
+                sidetone,
+                server_client,
+            );
+        });
+
+        Self { cmd_tx, notice_rx }
+    }
+
+    pub fn update_config(&self, wpm: f64, mode: PaddleMode) {
+        let _ = self.cmd_tx.send(PaddleCmd::UpdateConfig { wpm, mode });
+    }
+
+    pub fn set_swap(&self, swap: bool) {
+        let _ = self.cmd_tx.send(PaddleCmd::SetSwap(swap));
+    }
+
+    pub fn abort(&self) {
+        let _ = self.cmd_tx.send(PaddleCmd::Abort);
+    }
+
+    pub fn shutdown(&self) {
+        let _ = self.cmd_tx.send(PaddleCmd::Shutdown);
+    }
+
+    pub fn try_recv(&self) -> Option<PaddleNotice> {
+        self.notice_rx.try_recv().ok()
+    }
+}
+
+/// Auto-detect the Pico Keyer Interface by USB VID/PID (`c0de:cafe`).
+pub fn find_pico_port() -> Option<String> {
+    let ports = serialport::available_ports().ok()?;
+    for p in ports {
+        if let SerialPortType::UsbPort(info) = p.port_type {
+            if info.vid == PICO_USB_VID && info.pid == PICO_USB_PID {
+                return Some(p.port_name);
+            }
+        }
+    }
+    None
+}
+
+fn serial_reader_loop(
+    port_spec: Option<String>,
+    raw_dit: Arc<AtomicBool>,
+    raw_dah: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    notice_tx: Sender<PaddleNotice>,
+) {
+    let mut last_status_err = String::new();
+
+    while !stop.load(Ordering::Relaxed) {
+        let path = match &port_spec {
+            Some(p) => p.clone(),
+            None => match find_pico_port() {
+                Some(p) => p,
+                None => {
+                    let msg = "waiting for Pico".to_string();
+                    if last_status_err != msg {
+                        let _ = notice_tx.send(PaddleNotice::Disconnected(msg.clone()));
+                        last_status_err = msg;
+                    }
+                    sleep_interruptible(&stop, Duration::from_secs(1));
+                    continue;
+                }
+            },
+        };
+
+        let mut port = match serialport::new(&path, 115_200)
+            .timeout(Duration::from_millis(200))
+            .open()
+        {
+            Ok(p) => p,
+            Err(e) => {
+                let msg = format!("{path}: {e}");
+                if last_status_err != msg {
+                    let _ = notice_tx.send(PaddleNotice::Disconnected(msg.clone()));
+                    last_status_err = msg;
+                }
+                sleep_interruptible(&stop, Duration::from_secs(1));
+                continue;
+            }
+        };
+
+        // Assert DTR so Embassy USB CDC-ACM `wait_connection()` sees the host as connected.
+        let _ = port.write_data_terminal_ready(true);
+        last_status_err.clear();
+        let _ = notice_tx.send(PaddleNotice::Connected(path.clone()));
+
+        let mut buf = [0u8; 64];
+        while !stop.load(Ordering::Relaxed) {
+            match port.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    for &byte in &buf[..n] {
+                        match byte {
+                            CODE_DIT_ON => raw_dit.store(true, Ordering::Relaxed),
+                            CODE_DIT_OFF => raw_dit.store(false, Ordering::Relaxed),
+                            CODE_DAH_ON => raw_dah.store(true, Ordering::Relaxed),
+                            CODE_DAH_OFF => raw_dah.store(false, Ordering::Relaxed),
+                            _ => {}
+                        }
+                    }
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::TimedOut => {}
+                Err(e) => {
+                    let msg = format!("disconnected ({e})");
+                    let _ = notice_tx.send(PaddleNotice::Disconnected(msg.clone()));
+                    last_status_err = msg;
+                    break;
+                }
+            }
+        }
+
+        // Release both paddles on disconnect so keyer never gets stuck.
+        raw_dit.store(false, Ordering::Relaxed);
+        raw_dah.store(false, Ordering::Relaxed);
+        if !stop.load(Ordering::Relaxed) {
+            sleep_interruptible(&stop, Duration::from_millis(500));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn keyer_loop(
+    mut wpm: f64,
+    mut mode: PaddleMode,
+    raw_dit: Arc<AtomicBool>,
+    raw_dah: Arc<AtomicBool>,
+    swapped: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    cmd_rx: Receiver<PaddleCmd>,
+    notice_tx: Sender<PaddleNotice>,
+    sidetone: SidetoneControl,
+    server_client: ClientSender,
+) {
+    let start = Instant::now();
+    let mut dit_deb = PaddleDebouncer::new();
+    let mut dah_deb = PaddleDebouncer::new();
+    let mut dit_debounced = false;
+    let mut dah_debounced = false;
+    let mut keyer = Keyer::new(wpm, mode.to_keyer_mode());
+    let mut pending_config: Option<(f64, PaddleMode)> = None;
+    let mut current_code = String::new();
+    let mut key_is_down = false;
+    let mut last_key_off_us: Option<u64> = None;
+
+    loop {
+        let now = start.elapsed().as_micros() as u64;
+
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                PaddleCmd::UpdateConfig {
+                    wpm: new_wpm,
+                    mode: new_mode,
+                } => {
+                    pending_config = Some((new_wpm, new_mode));
+                }
+                PaddleCmd::SetSwap(s) => {
+                    swapped.store(s, Ordering::Relaxed);
+                }
+                PaddleCmd::Abort => {
+                    keyer = Keyer::new(wpm, mode.to_keyer_mode());
+                    dit_debounced = false;
+                    dah_debounced = false;
+                    last_key_off_us = None;
+                    current_code.clear();
+                    let _ = notice_tx.send(PaddleNotice::Code(String::new()));
+                    if key_is_down {
+                        key_is_down = false;
+                        sidetone.set_paddle_key(false);
+                        let _ = notice_tx.send(PaddleNotice::Key(false));
+                    }
+                }
+                PaddleCmd::Shutdown => {
+                    stop.store(true, Ordering::Relaxed);
+                    if key_is_down {
+                        sidetone.set_paddle_key(false);
+                        server_client.manual_key(false);
+                    }
+                    return;
+                }
+            }
+        }
+
+        let is_swapped = swapped.load(Ordering::Relaxed);
+        let dit_in = if is_swapped {
+            raw_dah.load(Ordering::Relaxed)
+        } else {
+            raw_dit.load(Ordering::Relaxed)
+        };
+        let dah_in = if is_swapped {
+            raw_dit.load(Ordering::Relaxed)
+        } else {
+            raw_dah.load(Ordering::Relaxed)
+        };
+
+        if let Some(action) = dit_deb.poll(now, dit_in) {
+            let pressed = matches!(action, Action::Down);
+            dit_debounced = pressed;
+            keyer.set_dit(pressed, now);
+        }
+        if let Some(action) = dah_deb.poll(now, dah_in) {
+            let pressed = matches!(action, Action::Down);
+            dah_debounced = pressed;
+            keyer.set_dah(pressed, now);
+        }
+
+        // Apply pending WPM / mode changes cleanly between elements.
+        // Note: `keyer_lib::Keyer::is_idle()` remains false once it enters `PlayState::InGap`,
+        // so we detect element boundaries via `!keyer.is_key_on()` and `last_key_off_us`.
+        if let Some((new_wpm, new_mode)) = pending_config {
+            let old_unit_us = (1_200_000.0 / wpm) as u64;
+            let ready = if keyer.is_key_on() {
+                false
+            } else {
+                match last_key_off_us {
+                    None => true,
+                    Some(t_off) if dit_debounced || dah_debounced => {
+                        now.saturating_sub(t_off) >= old_unit_us.saturating_sub(200)
+                    }
+                    Some(t_off) => now.saturating_sub(t_off) >= old_unit_us + 1_000,
+                }
+            };
+            if ready {
+                wpm = new_wpm;
+                mode = new_mode;
+                keyer = Keyer::new(wpm, mode.to_keyer_mode());
+                if dit_debounced {
+                    keyer.set_dit(true, now);
+                }
+                if dah_debounced {
+                    keyer.set_dah(true, now);
+                }
+                pending_config = None;
+            }
+        }
+
+        for ev in keyer.tick(now) {
+            match ev {
+                KeyEvent::KeyOn => {
+                    key_is_down = true;
+                    sidetone.set_paddle_key(true);
+                    server_client.manual_key(true);
+                    let _ = notice_tx.send(PaddleNotice::Key(true));
+                }
+                KeyEvent::KeyOff => {
+                    key_is_down = false;
+                    last_key_off_us = Some(now);
+                    sidetone.set_paddle_key(false);
+                    server_client.manual_key(false);
+                    let _ = notice_tx.send(PaddleNotice::Key(false));
+                }
+                KeyEvent::Dit => {
+                    current_code.push('.');
+                    let _ = notice_tx.send(PaddleNotice::Code(current_code.clone()));
+                }
+                KeyEvent::Dah => {
+                    current_code.push('-');
+                    let _ = notice_tx.send(PaddleNotice::Code(current_code.clone()));
+                }
+                KeyEvent::CharSpace => {
+                    if !current_code.is_empty() {
+                        let ch = decode_morse(&current_code).unwrap_or('?');
+                        current_code.clear();
+                        let _ = notice_tx.send(PaddleNotice::Decoded(ch));
+                        let _ = notice_tx.send(PaddleNotice::Code(String::new()));
+                    }
+                }
+                KeyEvent::WordSpace => {
+                    let _ = notice_tx.send(PaddleNotice::Decoded(' '));
+                }
+            }
+        }
+
+        thread::sleep(KEYER_TICK);
+    }
+}
+
+fn sleep_interruptible(stop: &AtomicBool, dur: Duration) {
+    let deadline = Instant::now() + dur;
+    while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+}

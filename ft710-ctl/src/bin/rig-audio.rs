@@ -503,11 +503,19 @@ impl Drop for TerminalGuard {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragTarget {
+    None,
+    Threshold,
+    Hang,
+}
+
 struct TuiApp {
     source: String,
     sink: String,
     slider_area: Rect,
-    dragging_slider: bool,
+    hang_area: Rect,
+    dragging: DragTarget,
     should_quit: bool,
 }
 
@@ -517,7 +525,8 @@ impl TuiApp {
             source,
             sink,
             slider_area: Rect::default(),
-            dragging_slider: false,
+            hang_area: Rect::default(),
+            dragging: DragTarget::None,
             should_quit: false,
         }
     }
@@ -590,6 +599,20 @@ impl TuiApp {
         shared.hang_ms.store(next, Ordering::Relaxed);
     }
 
+    fn set_hang_from_column(&self, col: u16, shared: &SharedAudio) {
+        if self.hang_area.width < 2 {
+            return;
+        }
+        let rel = col
+            .saturating_sub(self.hang_area.x)
+            .min(self.hang_area.width - 1);
+        let frac = rel as f32 / (self.hang_area.width - 1) as f32;
+        let ms = MIN_HANG_MS as f32 + frac * (MAX_HANG_MS - MIN_HANG_MS) as f32;
+        // Snap to 50 ms steps for clean mouse dragging
+        let snapped = ((ms / 50.0).round() as u32 * 50).clamp(MIN_HANG_MS, MAX_HANG_MS);
+        shared.hang_ms.store(snapped, Ordering::Relaxed);
+    }
+
     fn adjust_gain(shared: &SharedAudio, delta_x100: i32) {
         let cur = shared.gain_x100.load(Ordering::Relaxed) as i32;
         let next = (cur + delta_x100).clamp(0, 400) as u32;
@@ -614,8 +637,8 @@ impl TuiApp {
             match key.code {
                 KeyCode::Left => Self::adjust_pitch(shared, -10),
                 KeyCode::Right => Self::adjust_pitch(shared, 10),
-                KeyCode::Up => Self::adjust_threshold(shared, true, true),
-                KeyCode::Down => Self::adjust_threshold(shared, true, false),
+                KeyCode::Up => Self::adjust_hang(shared, 100),
+                KeyCode::Down => Self::adjust_hang(shared, -100),
                 _ => {}
             }
             return;
@@ -646,24 +669,47 @@ impl TuiApp {
     }
 
     fn handle_mouse(&mut self, mouse: MouseEvent, shared: &SharedAudio) {
-        let in_slider_y = mouse.row >= self.slider_area.y.saturating_sub(1)
+        let in_thresh_y = mouse.row >= self.slider_area.y.saturating_sub(1)
             && mouse.row <= self.slider_area.y.saturating_add(1);
-        let in_slider_x = mouse.column >= self.slider_area.x
+        let in_thresh_x = mouse.column >= self.slider_area.x
             && mouse.column < self.slider_area.x.saturating_add(self.slider_area.width);
 
+        let in_hang_y = mouse.row == self.hang_area.y;
+        let in_hang_x = mouse.column >= self.hang_area.x
+            && mouse.column < self.hang_area.x.saturating_add(self.hang_area.width);
+
         match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) if in_slider_x && in_slider_y => {
-                self.dragging_slider = true;
-                self.set_threshold_from_column(mouse.column, shared);
+            MouseEventKind::Down(MouseButton::Left) => {
+                if in_hang_x && in_hang_y {
+                    self.dragging = DragTarget::Hang;
+                    self.set_hang_from_column(mouse.column, shared);
+                } else if in_thresh_x && in_thresh_y {
+                    self.dragging = DragTarget::Threshold;
+                    self.set_threshold_from_column(mouse.column, shared);
+                }
             }
-            MouseEventKind::Drag(MouseButton::Left) if self.dragging_slider => {
-                self.set_threshold_from_column(mouse.column, shared);
-            }
+            MouseEventKind::Drag(MouseButton::Left) => match self.dragging {
+                DragTarget::Threshold => self.set_threshold_from_column(mouse.column, shared),
+                DragTarget::Hang => self.set_hang_from_column(mouse.column, shared),
+                DragTarget::None => {}
+            },
             MouseEventKind::Up(MouseButton::Left) => {
-                self.dragging_slider = false;
+                self.dragging = DragTarget::None;
             }
-            MouseEventKind::ScrollUp => Self::adjust_threshold(shared, false, true),
-            MouseEventKind::ScrollDown => Self::adjust_threshold(shared, false, false),
+            MouseEventKind::ScrollUp => {
+                if in_hang_y {
+                    Self::adjust_hang(shared, 50);
+                } else {
+                    Self::adjust_threshold(shared, false, true);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if in_hang_y {
+                    Self::adjust_hang(shared, -50);
+                } else {
+                    Self::adjust_threshold(shared, false, false);
+                }
+            }
             _ => {}
         }
     }
@@ -685,7 +731,7 @@ fn draw(f: &mut Frame, app: &mut TuiApp, shared: &SharedAudio) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(4),
-            Constraint::Min(9),
+            Constraint::Min(10),
             Constraint::Length(4),
         ])
         .split(f.area());
@@ -730,8 +776,10 @@ fn draw(f: &mut Frame, app: &mut TuiApp, shared: &SharedAudio) {
         Style::default().fg(Color::Magenta),
     );
     let hang_span = Span::styled(
-        format!(" Hang: {}ms ", params.hang_ms),
-        Style::default().fg(Color::Blue),
+        format!(" Hang: {}ms (S-↑/↓) ", params.hang_ms),
+        Style::default()
+            .fg(Color::Blue)
+            .add_modifier(Modifier::BOLD),
     );
     let closed_span = Span::styled(
         if params.soft_dim {
@@ -783,8 +831,8 @@ fn draw(f: &mut Frame, app: &mut TuiApp, shared: &SharedAudio) {
 
     // 2. Main Squelch Meter + Interactive Slider Panel
     let panel = chunks[1];
-    let inner_x = panel.x.saturating_add(2);
-    let inner_w = panel.width.saturating_sub(4);
+    let inner_x = panel.x.saturating_add(1);
+    let inner_w = panel.width.saturating_sub(2);
 
     let (min_val, max_val, cur_val, thresh_val, scale_l, scale_r, val_label, thresh_label) =
         match params.mode {
@@ -895,6 +943,46 @@ fn draw(f: &mut Frame, app: &mut TuiApp, shared: &SharedAudio) {
         ),
     ]);
 
+    // Interactive Hang Time slider bar (line index 5 inside panel -> panel.y + 6)
+    let hang_bar_w = bar_width.saturating_sub(6).max(10);
+    let hang_frac =
+        ((params.hang_ms - MIN_HANG_MS) as f32 / (MAX_HANG_MS - MIN_HANG_MS) as f32).clamp(0.0, 1.0);
+    let hang_col = ((hang_frac * (hang_bar_w.saturating_sub(1)) as f32).round() as usize)
+        .min(hang_bar_w.saturating_sub(1));
+
+    app.hang_area = Rect {
+        x: inner_x.saturating_add(7), // after "Hang: ["
+        y: panel.y.saturating_add(6),
+        width: hang_bar_w as u16,
+        height: 1,
+    };
+
+    let mut hang_spans = Vec::with_capacity(hang_bar_w + 5);
+    hang_spans.push(Span::styled("Hang: ", Style::default().fg(Color::Gray)));
+    hang_spans.push(Span::styled("[", Style::default().fg(Color::DarkGray)));
+    for i in 0..hang_bar_w {
+        if i == hang_col {
+            hang_spans.push(Span::styled(
+                "┃",
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else if i < hang_col {
+            hang_spans.push(Span::styled("━", Style::default().fg(Color::Blue)));
+        } else {
+            hang_spans.push(Span::styled("─", Style::default().fg(Color::DarkGray)));
+        }
+    }
+    hang_spans.push(Span::styled("] ", Style::default().fg(Color::DarkGray)));
+    hang_spans.push(Span::styled(
+        format!("{:4} ms", params.hang_ms),
+        Style::default()
+            .fg(Color::Blue)
+            .add_modifier(Modifier::BOLD),
+    ));
+    let hang_line = Line::from(hang_spans);
+
     let stats_line = Line::from(vec![
         Span::styled("CW Purity: ", Style::default().fg(Color::Gray)),
         Span::styled(
@@ -931,12 +1019,13 @@ fn draw(f: &mut Frame, app: &mut TuiApp, shared: &SharedAudio) {
         Line::from(meter_spans),
         pointer_line,
         Line::raw(""),
+        hang_line,
         gate_line,
     ])
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title(" CW Tone Purity & Squelch Threshold (←/→ or drag slider) ")
+            .title(" CW Tone Purity & Squelch Threshold (←/→ or drag sliders) ")
             .border_style(Style::default().fg(border_color)),
     );
     f.render_widget(body, panel);
@@ -944,11 +1033,11 @@ fn draw(f: &mut Frame, app: &mut TuiApp, shared: &SharedAudio) {
     // 3. Controls footer
     let controls = Paragraph::new(vec![
         Line::from(Span::styled(
-            " ←/→ or ↑/↓: Threshold (±1%) │ Shift+↑/↓ or PgUp/Dn: ±5% │ Mouse: Click/Drag/Scroll bar",
+            " ←/→ or ↑/↓: Threshold (±1%) │ PgUp/Dn: ±5% │ Shift+↑/↓: Hang (±100ms) │ [/]: Hang (±50ms) │ Mouse: Drag sliders",
             Style::default().fg(Color::Gray),
         )),
         Line::from(Span::styled(
-            " Shift+←/→: Pitch (±10 Hz) │ [/]: Hang (±50 ms) │ Tab: Purity/Narrow/Level │ Space: Bypass │ m: Dim/Mute │ +/-: Gain │ q: Quit",
+            " Shift+←/→: Pitch (±10 Hz) │ Tab: Purity/Narrow/Level │ Space: Bypass │ m: Dim/Mute │ +/-: Gain │ q: Quit",
             Style::default().fg(Color::DarkGray),
         )),
     ])

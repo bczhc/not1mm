@@ -36,10 +36,11 @@ cargo build --release
 | Input | Action |
 |---|---|
 | `←` / `→` or `↑` / `↓` | Adjust squelch threshold (`±1%` in Purity/Narrow, `±0.5` dB in Level) |
-| `Shift+↑/↓` or `PgUp`/`PgDn` | Coarse threshold (`±5%` / `±2.0` dB) |
-| Mouse click / drag / scroll on bar | Set squelch threshold directly |
+| `PgUp` / `PgDn` | Coarse threshold (`±5%` / `±2.0` dB) |
+| `Shift+↑` / `Shift+↓` | Adjust squelch hang time (`±100` ms, `0..=5000` ms, default `400` ms) |
+| `[` / `]` | Fine-adjust squelch hang time (`±50` ms) |
+| Mouse click / drag / scroll on bars | Set threshold or hang time slider directly |
 | `Shift+←` / `Shift+→` | Adjust CW pitch (`±10` Hz, default `700` Hz) |
-| `[` / `]` | Adjust squelch hang time (`±50` ms, default `400` ms) |
 | `Tab` | Switch mode (`Purity ±60Hz` / `Narrow 1-bin` / `Level dBFS`) |
 | `Space` | Toggle bypass (raw pass-through A/B compare) |
 | `m` | Toggle closed floor (`-∞ dB` full mute / `-20 dB` soft dim) |

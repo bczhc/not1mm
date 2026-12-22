@@ -20,8 +20,8 @@ pub const MIN_CW_PITCH_HZ: f32 = 300.0;
 pub const MAX_CW_PITCH_HZ: f32 = 1200.0;
 
 pub const DEFAULT_HANG_MS: u32 = 400;
-pub const MIN_HANG_MS: u32 = 50;
-pub const MAX_HANG_MS: u32 = 2000;
+pub const MIN_HANG_MS: u32 = 0;
+pub const MAX_HANG_MS: u32 = 5000;
 
 pub const DEFAULT_PURITY_THRESHOLD_PCT: f32 = 45.0;
 pub const MIN_PURITY_THRESHOLD_PCT: f32 = 5.0;
@@ -320,10 +320,13 @@ impl CwSquelch {
             if trigger {
                 self.gate_open = true;
                 self.hang_remaining = hang_samples;
-            } else if self.hang_remaining > 0 {
-                self.hang_remaining -= 1;
             } else {
-                self.gate_open = false;
+                self.hang_remaining = self.hang_remaining.min(hang_samples);
+                if self.hang_remaining > 0 {
+                    self.hang_remaining -= 1;
+                } else {
+                    self.gate_open = false;
+                }
             }
 
             // 4. Smooth gain ramp (3 ms attack, 45 ms release) applied to the lookahead-delayed audio

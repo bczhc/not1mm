@@ -285,6 +285,23 @@ impl App {
         }
     }
 
+    fn abort_tx(
+        &mut self,
+        client: &ServerClient,
+        paddle: Option<&PaddleWorker>,
+        sidetone: &SidetoneControl,
+    ) {
+        client.abort();
+        if let Some(p) = paddle {
+            p.abort();
+        }
+        sidetone.set_paddle_key(false);
+        sidetone.set_server_key(false);
+        self.paddle_key = false;
+        self.server_key = false;
+        self.set_notice("Aborted TX");
+    }
+
     fn handle_key(
         &mut self,
         key: KeyEvent,
@@ -298,8 +315,15 @@ impl App {
 
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
-                KeyCode::Char('c') | KeyCode::Char('q') => {
-                    self.should_quit = true;
+                KeyCode::Char('c') => {
+                    self.abort_tx(client, paddle, sidetone);
+                }
+                KeyCode::Char('d') => {
+                    if self.buffer.is_empty() {
+                        self.should_quit = true;
+                    } else {
+                        self.set_notice("Input buffer not empty (Ctrl+C/Esc to abort first)");
+                    }
                 }
                 KeyCode::Char('l') => {
                     self.sent.clear();
@@ -343,15 +367,7 @@ impl App {
                 self.set_notice(format!("Keyer mode: {}", self.mode.label()));
             }
             KeyCode::Esc => {
-                client.abort();
-                if let Some(p) = paddle {
-                    p.abort();
-                }
-                sidetone.set_paddle_key(false);
-                sidetone.set_server_key(false);
-                self.paddle_key = false;
-                self.server_key = false;
-                self.set_notice("Aborted TX");
+                self.abort_tx(client, paddle, sidetone);
             }
             KeyCode::Backspace if self.connected => {
                 client.pop();
@@ -694,13 +710,13 @@ fn draw(f: &mut Frame, app: &App, sidetone: &SidetoneControl) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                " │ ↑/↓: WPM │ Tab: Mode │ Ctrl+M: Mute │ Ctrl+R: Swap │ Esc: Abort │ Ctrl+C: Quit",
+                " │ ↑/↓: WPM │ Tab: Mode │ Ctrl+M: Mute │ Ctrl+R: Swap │ Ctrl+C/Esc: Abort │ Ctrl+D: Quit",
                 Style::default().fg(Color::DarkGray),
             ),
         ])
     } else {
         Line::from(Span::styled(
-            " ↑/↓: WPM (±1) │ Tab: Mode │ Ctrl+M: Mute │ Ctrl+R: Swap │ Bksp: Undo │ Esc: Abort │ Ctrl+L: Clear │ Ctrl+C: Quit",
+            " ↑/↓: WPM (±1) │ Tab: Mode │ Ctrl+M: Mute │ Ctrl+R: Swap │ Bksp: Undo │ Ctrl+C/Esc: Abort │ Ctrl+L: Clear │ Ctrl+D: Quit",
             Style::default().fg(Color::DarkGray),
         ))
     };

@@ -40,9 +40,9 @@ cargo build --release
 | `Ctrl+M` | Mute / unmute PC sidetone |
 | `Ctrl+R` | Swap dit / dah paddles |
 | `Backspace` | Delete last unsent queued keyboard character |
-| `Esc` | Abort current transmission immediately |
+| `Esc` / `Ctrl+C` | Abort current transmission immediately |
 | `Ctrl+L` | Clear sent / decoded history |
-| `Ctrl+C` / `Ctrl+Q` | Quit |
+| `Ctrl+D` | Quit (when input buffer is empty) |
 
 ## API Documentation
 

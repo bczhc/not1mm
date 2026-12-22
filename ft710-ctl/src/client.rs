@@ -16,6 +16,7 @@ pub enum ClientRequest {
     Push(String),
     Pop,
     SetWpm(f64),
+    SetBkDelay(u64),
     ManualKey(bool),
     Abort,
     Shutdown,
@@ -57,6 +58,10 @@ impl ClientSender {
         let _ = self.req_tx.send(ClientRequest::SetWpm(wpm));
     }
 
+    pub fn set_bk_delay(&self, ms: u64) {
+        let _ = self.req_tx.send(ClientRequest::SetBkDelay(ms));
+    }
+
     pub fn manual_key(&self, on: bool) {
         let _ = self.req_tx.send(ClientRequest::ManualKey(on));
     }
@@ -79,12 +84,17 @@ pub struct ServerClient {
 impl ServerClient {
     /// Spawn a background client that connects to `addr:port`, subscribes to live events,
     /// polls rig frequency/mode periodically, and automatically reconnects on disconnect.
-    pub fn spawn(addr: String, port: u16, initial_wpm: Option<f64>) -> Self {
+    pub fn spawn(
+        addr: String,
+        port: u16,
+        initial_wpm: Option<f64>,
+        initial_bk_delay_ms: Option<u64>,
+    ) -> Self {
         let (req_tx, req_rx) = mpsc::channel();
         let (notice_tx, notice_rx) = mpsc::channel();
 
         thread::spawn(move || {
-            connection_loop(&addr, port, initial_wpm, req_rx, notice_tx);
+            connection_loop(&addr, port, initial_wpm, initial_bk_delay_ms, req_rx, notice_tx);
         });
 
         Self {
@@ -107,6 +117,10 @@ impl ServerClient {
 
     pub fn set_wpm(&self, wpm: f64) {
         self.sender.set_wpm(wpm);
+    }
+
+    pub fn set_bk_delay(&self, ms: u64) {
+        self.sender.set_bk_delay(ms);
     }
 
     pub fn manual_key(&self, on: bool) {
@@ -138,6 +152,7 @@ fn connection_loop(
     addr: &str,
     port: u16,
     mut initial_wpm: Option<f64>,
+    mut initial_bk_delay_ms: Option<u64>,
     req_rx: Receiver<ClientRequest>,
     notice_tx: Sender<ClientNotice>,
 ) {
@@ -217,6 +232,9 @@ fn connection_loop(
                 PendingReply::Ignore,
             );
         }
+        if let Some(ms) = initial_bk_delay_ms.take() {
+            let _ = send_line(&mut writer, &format!("\\bkdelay {ms}"), PendingReply::Ignore);
+        }
 
         let _ = send_line(&mut writer, "\\freq", PendingReply::Freq);
         let _ = send_line(&mut writer, "\\mode", PendingReply::Mode);
@@ -247,6 +265,16 @@ fn connection_loop(
                     if let Err(e) = send_line(
                         &mut writer,
                         &format!("\\wpm {}", format_wpm(wpm)),
+                        PendingReply::Ignore,
+                    ) {
+                        let _ = notice_tx.send(ClientNotice::Disconnected(e.to_string()));
+                        break;
+                    }
+                }
+                Ok(ClientRequest::SetBkDelay(ms)) => {
+                    if let Err(e) = send_line(
+                        &mut writer,
+                        &format!("\\bkdelay {ms}"),
                         PendingReply::Ignore,
                     ) {
                         let _ = notice_tx.send(ClientNotice::Disconnected(e.to_string()));

@@ -4,6 +4,10 @@ pub const DEFAULT_ADDR: &str = "127.0.0.1";
 pub const DEFAULT_PORT: u16 = 6789;
 pub const MIN_WPM: f64 = 5.0;
 pub const MAX_WPM: f64 = 60.0;
+pub const DEFAULT_BK_DELAY_MS: u64 = 500;
+pub const MIN_BK_DELAY_MS: u64 = 0;
+pub const MAX_BK_DELAY_MS: u64 = 5000;
+pub const BK_DELAY_STEP_MS: u64 = 100;
 
 /// Parsed client-to-server command.
 #[derive(Debug, Clone, PartialEq)]
@@ -30,6 +34,10 @@ pub enum Command {
     GetBuf,
     /// `\key <0|1>` -> `OK` | `ERR` (direct real-time CW key down/up for paddle/external keyer)
     ManualKey(bool),
+    /// `\bkdelay` -> `<ms>` (query manual keying PTT break-in delay in ms)
+    GetBkDelay,
+    /// `\bkdelay <ms>` -> `OK` | `ERR` (set manual keying PTT break-in delay in ms, 0..=5000)
+    SetBkDelay(u64),
     /// `\subscribe` -> `OK` followed by async `!` events
     Subscribe,
     /// `\unsubscribe` -> `OK`
@@ -100,6 +108,21 @@ impl Command {
                 _ => Self::Invalid,
             };
         }
+        if let Some(rest) = lower.strip_prefix("\\bkdelay") {
+            if rest.is_empty() {
+                return Self::GetBkDelay;
+            }
+            if !rest.starts_with(char::is_whitespace) {
+                return Self::Invalid;
+            }
+            let arg = rest.trim();
+            if let Ok(ms) = arg.parse::<u64>() {
+                if (MIN_BK_DELAY_MS..=MAX_BK_DELAY_MS).contains(&ms) {
+                    return Self::SetBkDelay(ms);
+                }
+            }
+            return Self::Invalid;
+        }
         if let Some(rest) = lower.strip_prefix("\\wpm") {
             if rest.is_empty() {
                 return Self::GetWpm;
@@ -149,6 +172,8 @@ pub enum ServerEvent {
     Key(bool),
     /// `!wpm <n>` — keying speed in WPM.
     Wpm(f64),
+    /// `!bkdelay <ms>` — manual keying PTT break-in delay in milliseconds.
+    BkDelay(u64),
 }
 
 impl ServerEvent {
@@ -160,6 +185,7 @@ impl ServerEvent {
             Self::Tx(on) => format!("!tx {}", if *on { 1 } else { 0 }),
             Self::Key(on) => format!("!key {}", if *on { 1 } else { 0 }),
             Self::Wpm(wpm) => format!("!wpm {}", format_wpm(*wpm)),
+            Self::BkDelay(ms) => format!("!bkdelay {ms}"),
         }
     }
 
@@ -196,6 +222,10 @@ impl ServerEvent {
             if wpm.is_finite() && wpm > 0.0 {
                 return Some(Self::Wpm(wpm));
             }
+        }
+        if let Some(rest) = line.strip_prefix("!bkdelay ") {
+            let ms = rest.parse::<u64>().ok()?;
+            return Some(Self::BkDelay(ms));
         }
         None
     }
@@ -245,6 +275,11 @@ mod tests {
         assert_eq!(Command::parse("\\key 0\n"), Command::ManualKey(false));
         assert_eq!(Command::parse("\\key 2\n"), Command::Invalid);
         assert_eq!(Command::parse("\\key\n"), Command::Invalid);
+        assert_eq!(Command::parse("\\bkdelay\n"), Command::GetBkDelay);
+        assert_eq!(Command::parse("\\bkdelay 0\n"), Command::SetBkDelay(0));
+        assert_eq!(Command::parse("\\bkdelay 600\n"), Command::SetBkDelay(600));
+        assert_eq!(Command::parse("\\bkdelay 9999\n"), Command::Invalid);
+        assert_eq!(Command::parse("\\bkdelay -1\n"), Command::Invalid);
         assert_eq!(Command::parse("\\unknown\n"), Command::Invalid);
 
         // \push must preserve spaces!
@@ -281,6 +316,8 @@ mod tests {
             ServerEvent::Key(false),
             ServerEvent::Wpm(20.0),
             ServerEvent::Wpm(22.5),
+            ServerEvent::BkDelay(500),
+            ServerEvent::BkDelay(0),
         ];
         for ev in events {
             let line = ev.to_line();

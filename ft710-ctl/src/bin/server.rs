@@ -21,7 +21,8 @@ use serialport::SerialPort;
 
 use ft710_ctl::keyer::{EngineDelta, KeyerEngine};
 use ft710_ctl::protocol::{
-    format_buf_reply, format_wpm, Command, ServerEvent, DEFAULT_ADDR, DEFAULT_PORT,
+    format_buf_reply, format_wpm, Command, ServerEvent, DEFAULT_ADDR, DEFAULT_BK_DELAY_MS,
+    DEFAULT_PORT,
 };
 use ft710_ctl::rig::{CatExchange, CatStatus, RigCat};
 
@@ -75,8 +76,8 @@ struct Cli {
     #[arg(long)]
     no_rig: bool,
 
-    /// PTT hold time in ms after manual `\key 0` before returning to RX
-    #[arg(long, default_value_t = 500)]
+    /// PTT break-in delay in ms after manual `\key 0` before returning to RX
+    #[arg(long, alias = "bk-delay", default_value_t = DEFAULT_BK_DELAY_MS)]
     ptt_hang_ms: u64,
 
     /// Log all API traffic, push events, and radio serial (CAT + DTR/RTS) activity
@@ -396,10 +397,24 @@ fn handle_command(
             drop(s);
             let _ = client_tx.send("OK".to_string());
         }
+        Command::GetBkDelay => {
+            let ms = state.lock().unwrap().engine.manual_ptt_hang_ms();
+            let _ = client_tx.send(ms.to_string());
+        }
+        Command::SetBkDelay(ms) => {
+            let mut s = state.lock().unwrap();
+            s.engine.set_manual_ptt_hang_ms(ms);
+            hub.lock()
+                .unwrap()
+                .broadcast_events(&[ServerEvent::BkDelay(ms)]);
+            drop(s);
+            let _ = client_tx.send("OK".to_string());
+        }
         Command::Subscribe => {
             let s = state.lock().unwrap();
             let snapshot = [
                 ServerEvent::Wpm(s.engine.wpm()),
+                ServerEvent::BkDelay(s.engine.manual_ptt_hang_ms()),
                 ServerEvent::Tx(s.engine.is_busy()),
                 ServerEvent::Key(s.engine.is_key_down()),
                 ServerEvent::Buf(s.engine.buffer()),

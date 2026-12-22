@@ -36,6 +36,7 @@ cargo build --release
 | Physical Pico paddle | Real-time keying (interrupts keyboard buffer); pass `--decode-paddle` to also show live decode |
 | `Up` / `Down` | Adjust speed (`±1` WPM) for both paddle & keyboard |
 | `PageUp` / `PageDown` | Adjust speed (`±5` WPM) |
+| `Shift+Up` / `Shift+Down` | Adjust paddle break-in delay (`±100` ms, default `500` ms) |
 | `Tab` | Cycle paddle keyer mode (`Ultimatic` → `Iambic-B` → `Iambic-A` → `Straight`) |
 | `Ctrl+M` | Mute / unmute PC sidetone |
 | `Ctrl+R` | Swap dit / dah paddles |

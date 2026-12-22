@@ -172,6 +172,23 @@ Directly control the CW carrier line in real time (used by physical paddles / ex
 < OK
 ```
 
+#### `\bkdelay` / `\bkdelay <ms>`
+Query or dynamically set the manual-keying PTT break-in delay (equivalent to rig `BK-DELAY`), i.e. how long PTT (RTS) stays held after `\key 0` before returning to RX.
+
+- **Valid range**: `0`–`5000` ms (default `500` ms).
+- **Behavior**:
+  - Broadcasts `!bkdelay <ms>` to all subscribed clients when updated.
+- **Replies**:
+  - `\bkdelay` → `<ms>` (e.g. `500`)
+  - `\bkdelay <ms>` → `OK` or `ERR`
+
+```text
+> \bkdelay
+< 500
+> \bkdelay 300
+< OK
+```
+
 ---
 
 ### 2.4 Rig CAT Queries (FT-710)
@@ -210,6 +227,7 @@ Enable asynchronous push events on the current TCP connection.
 - **Behavior**:
   - Replies `OK`, immediately followed by a full state snapshot:
     - `!wpm <n>`
+    - `!bkdelay <ms>`
     - `!tx <0|1>`
     - `!key <0|1>`
     - `!buf <text>`
@@ -236,6 +254,7 @@ Only sent to connections that have called `\subscribe`. Every event line starts 
 | `!tx <0\|1>` | PTT / TX state changed (`1` = TX active / BUSY, `0` = RX / IDLE). |
 | `!key <0\|1>` | CW carrier key line state changed (`1` = key down, `0` = key up). |
 | `!wpm <n>` | Keying speed changed (e.g. `!wpm 22`). |
+| `!bkdelay <ms>` | Manual-keying PTT break-in delay changed (e.g. `!bkdelay 500`). |
 
 ### Example Streaming Session
 
@@ -299,6 +318,6 @@ server [OPTIONS]
   --rig-device <PATH>    Rig CAT serial device [default: /dev/ttyUSB0]
   --rig-baud <BAUD>      Rig CAT serial baud rate [default: 38400]
   --no-rig               Disable rig CAT control
-  --ptt-hang-ms <MS>     PTT hold time in ms after manual `\key 0` [default: 500]
+  --ptt-hang-ms <MS>     PTT break-in delay in ms after manual `\key 0` (alias: `--bk-delay`) [default: 500]
   -v, --verbose          Log all API traffic, push events, and radio serial (CAT + DTR/RTS) activity
 ```

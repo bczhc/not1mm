@@ -27,7 +27,8 @@ use ft710_ctl::client::{ClientNotice, ServerClient};
 use ft710_ctl::morse::normalize_char;
 use ft710_ctl::paddle::{PaddleMode, PaddleNotice, PaddleWorker};
 use ft710_ctl::protocol::{
-    format_wpm, ServerEvent, DEFAULT_ADDR, DEFAULT_PORT, MAX_WPM, MIN_WPM,
+    format_wpm, ServerEvent, BK_DELAY_STEP_MS, DEFAULT_ADDR, DEFAULT_BK_DELAY_MS, DEFAULT_PORT,
+    MAX_BK_DELAY_MS, MAX_WPM, MIN_BK_DELAY_MS, MIN_WPM,
 };
 
 const MAX_SENT_HISTORY: usize = 4096;
@@ -49,6 +50,10 @@ struct Cli {
     /// Optionally set WPM on startup (otherwise inherits server's current WPM)
     #[arg(long)]
     wpm: Option<f64>,
+
+    /// Optionally set paddle break-in delay in ms on startup (0..=5000, default 500)
+    #[arg(long)]
+    bk_delay: Option<u64>,
 
     /// Pico paddle serial device path (omit to auto-detect USB c0de:cafe)
     #[arg(long)]
@@ -117,6 +122,7 @@ struct App {
     connected: bool,
     conn_error: Option<String>,
     wpm: f64,
+    bk_delay_ms: u64,
     mode: PaddleMode,
     swap: bool,
     tx: bool,
@@ -137,12 +143,9 @@ struct App {
 
 impl App {
     fn new(
+        cli: &Cli,
         endpoint: String,
-        initial_wpm: Option<f64>,
         mode: PaddleMode,
-        swap: bool,
-        paddle_enabled: bool,
-        decode_paddle: bool,
         audio_result: Result<(), String>,
     ) -> Self {
         let (audio_available, audio_error) = match audio_result {
@@ -153,17 +156,18 @@ impl App {
             endpoint,
             connected: false,
             conn_error: None,
-            wpm: initial_wpm.unwrap_or(20.0),
+            wpm: cli.wpm.unwrap_or(20.0),
+            bk_delay_ms: cli.bk_delay.unwrap_or(DEFAULT_BK_DELAY_MS),
             mode,
-            swap,
+            swap: cli.swap,
             tx: false,
             server_key: false,
             paddle_key: false,
             buffer: String::new(),
             sent: String::new(),
-            decode_paddle,
+            decode_paddle: cli.decode_paddle,
             paddle_code: String::new(),
-            paddle_conn: if paddle_enabled {
+            paddle_conn: if !cli.no_paddle {
                 PaddleConnState::Disconnected("searching...".to_string())
             } else {
                 PaddleConnState::Disabled
@@ -242,6 +246,9 @@ impl App {
                         p.update_config(wpm, self.mode);
                     }
                 }
+                ServerEvent::BkDelay(ms) => {
+                    self.bk_delay_ms = ms;
+                }
             },
             ClientNotice::RigFreq(freq) => self.rig_freq = freq,
             ClientNotice::RigMode(mode) => self.rig_mode = mode,
@@ -282,6 +289,15 @@ impl App {
             if let Some(p) = paddle {
                 p.update_config(next, self.mode);
             }
+        }
+    }
+
+    fn adjust_bk_delay(&mut self, delta_ms: i64, client: &ServerClient) {
+        let next = (self.bk_delay_ms as i64 + delta_ms)
+            .clamp(MIN_BK_DELAY_MS as i64, MAX_BK_DELAY_MS as i64) as u64;
+        if next != self.bk_delay_ms {
+            self.bk_delay_ms = next;
+            client.set_bk_delay(next);
         }
     }
 
@@ -352,6 +368,20 @@ impl App {
                 _ => {}
             }
             return;
+        }
+
+        if key.modifiers.contains(KeyModifiers::SHIFT) {
+            match key.code {
+                KeyCode::Up => {
+                    self.adjust_bk_delay(BK_DELAY_STEP_MS as i64, client);
+                    return;
+                }
+                KeyCode::Down => {
+                    self.adjust_bk_delay(-(BK_DELAY_STEP_MS as i64), client);
+                    return;
+                }
+                _ => {}
+            }
         }
 
         match key.code {
@@ -476,6 +506,11 @@ fn draw(f: &mut Frame, app: &App, sidetone: &SidetoneControl) {
             .add_modifier(Modifier::BOLD),
     );
 
+    let bk_span = Span::styled(
+        format!(" BK: {}ms (S-↑/↓) ", app.bk_delay_ms),
+        Style::default().fg(Color::Blue),
+    );
+
     let mode_span = Span::styled(
         format!(" Mode: {} (Tab) ", app.mode.label()),
         Style::default().fg(Color::Magenta),
@@ -545,6 +580,8 @@ fn draw(f: &mut Frame, app: &App, sidetone: &SidetoneControl) {
             key_span,
             sep.clone(),
             wpm_span,
+            sep.clone(),
+            bk_span,
             sep.clone(),
             mode_span,
             sep.clone(),
@@ -710,13 +747,13 @@ fn draw(f: &mut Frame, app: &App, sidetone: &SidetoneControl) {
                     .add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                " │ ↑/↓: WPM │ Tab: Mode │ Ctrl+M: Mute │ Ctrl+R: Swap │ Ctrl+C/Esc: Abort │ Ctrl+D: Quit",
+                " │ ↑/↓: WPM │ S-↑/↓: BK │ Tab: Mode │ Ctrl+M: Mute │ Ctrl+C/Esc: Abort │ Ctrl+D: Quit",
                 Style::default().fg(Color::DarkGray),
             ),
         ])
     } else {
         Line::from(Span::styled(
-            " ↑/↓: WPM (±1) │ Tab: Mode │ Ctrl+M: Mute │ Ctrl+R: Swap │ Bksp: Undo │ Ctrl+C/Esc: Abort │ Ctrl+L: Clear │ Ctrl+D: Quit",
+            " ↑/↓: WPM │ S-↑/↓: BK (±100ms) │ Tab: Mode │ Ctrl+M: Mute │ Ctrl+R: Swap │ Ctrl+C/Esc: Abort │ Ctrl+D: Quit",
             Style::default().fg(Color::DarkGray),
         ))
     };
@@ -728,6 +765,14 @@ fn main() -> io::Result<()> {
     if let Some(wpm) = cli.wpm {
         if !wpm.is_finite() || wpm <= 0.0 {
             eprintln!("invalid --wpm {wpm} (must be > 0)");
+            std::process::exit(1);
+        }
+    }
+    if let Some(ms) = cli.bk_delay {
+        if !(MIN_BK_DELAY_MS..=MAX_BK_DELAY_MS).contains(&ms) {
+            eprintln!(
+                "invalid --bk-delay {ms} (expected {MIN_BK_DELAY_MS}..={MAX_BK_DELAY_MS} ms)"
+            );
             std::process::exit(1);
         }
     }
@@ -764,14 +809,14 @@ fn main() -> io::Result<()> {
     }));
 
     let endpoint = format!("{}:{}", cli.addr, cli.port);
-    let client = ServerClient::spawn(cli.addr, cli.port, cli.wpm);
+    let client = ServerClient::spawn(cli.addr.clone(), cli.port, cli.wpm, cli.bk_delay);
     let initial_wpm = cli.wpm.unwrap_or(20.0);
 
     let paddle = if cli.no_paddle {
         None
     } else {
         Some(PaddleWorker::spawn(
-            cli.paddle,
+            cli.paddle.clone(),
             initial_wpm,
             mode,
             cli.swap,
@@ -780,15 +825,7 @@ fn main() -> io::Result<()> {
         ))
     };
 
-    let mut app = App::new(
-        endpoint,
-        cli.wpm,
-        mode,
-        cli.swap,
-        !cli.no_paddle,
-        cli.decode_paddle,
-        audio_res,
-    );
+    let mut app = App::new(&cli, endpoint, mode, audio_res);
     let mut guard = TerminalGuard::new()?;
 
     while !app.should_quit {

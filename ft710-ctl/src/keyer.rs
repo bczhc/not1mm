@@ -92,6 +92,14 @@ impl KeyerEngine {
         self.wpm
     }
 
+    pub fn manual_ptt_hang_ms(&self) -> u64 {
+        self.manual_ptt_hang_us / 1_000
+    }
+
+    pub fn set_manual_ptt_hang_ms(&mut self, ms: u64) {
+        self.manual_ptt_hang_us = ms.saturating_mul(1_000);
+    }
+
     pub fn is_busy(&self) -> bool {
         self.tx_active
     }

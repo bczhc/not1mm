@@ -37,35 +37,33 @@ cargo build --release
 
 ## `cw-tui` Controls
 
-### Global (active in both modes)
+### Unified Controls (identical whether Keyboard Keyer is hidden or visible)
 
 | Input | Action |
 |---|---|
+| `↑` / `↓` (`PgUp` / `PgDn`) | Adjust paddle & keyboard WPM (`±1` / `±5` WPM) |
+| `←` / `→` (`Shift+←/→`) | Adjust PC sidetone volume (`±5%` / `±10%`) |
+| `Shift+↑` / `Shift+↓` | Adjust paddle break-in delay (`±100` ms, default `500` ms) |
+| `Tab` | Switch RX squelch mode (`Purity ±60Hz` / `Narrow 1-bin` / `Level dBFS`) |
 | `Ctrl+K` | Toggle Keyboard Keyer panel visibility (default: hidden) |
 | `Ctrl+B` | Toggle Radio TX on/off (when off: beep-only local practice for both paddle & keyboard) |
 | `Ctrl+M` | Mute / unmute PC sidetone |
 | `Ctrl+R` | Swap dit / dah paddles |
 | `Ctrl+L` | Clear sent / decoded history |
+| `Ctrl+Q` | Quit |
 | Mouse drag / click / scroll | Drag Threshold / RX Vol / Hang sliders; click `Floor`, `SOUND/MUTED`, `DOT`, `BYPASS`, `Mode`, `TX/BEEP` |
 
-### When Keyboard Keyer is Hidden (Default — RX Squelch focus)
+### When Keyboard Keyer is Hidden (Default — RX Squelch keys)
 
 | Key | Action |
 |---|---|
-| `←` / `→` or `↑` / `↓` | Adjust squelch threshold (`±1%` in Purity/Narrow, `±0.5` dB in Level) |
-| `PgUp` / `PgDn` | Coarse threshold (`±5%` / `±2.0` dB) |
-| `Shift+↑` / `Shift+↓` | Adjust squelch hang time (`±100` ms, `0..=5000` ms, default `400` ms) |
-| `[` / `]` | Fine-adjust squelch hang time (`±50` ms) |
+| `[` / `]` (`{` / `}`) | Adjust squelch threshold (`±1%` / `±5%` in Purity/Narrow, `±0.5` / `±2.0` dB in Level) |
+| `,` / `.` | Adjust squelch hang time (`±50` ms) |
+| `<` / `>` | Adjust CW squelch pitch (`±10` Hz, default `700` Hz) |
 | `+` / `-` | Adjust RX output volume (`±5%`, `0%..=200%` slider / `--volume`) |
-| `Shift+←` / `Shift+→` | Adjust CW squelch pitch (`±10` Hz, default `700` Hz) |
-| `Tab` | Switch squelch mode (`Purity ±60Hz` / `Narrow 1-bin` / `Level dBFS`) |
 | `Space` | Toggle bypass (raw pass-through; hides red dot & turns off Pico LED) |
 | `m` | Toggle RX master audio mute (detection, red dot, and Pico LED stay active) |
 | `o` | Toggle Wayland top-right red dot overlay (does not affect Pico hardware LED) |
-| `Ctrl+↑/↓` (or `w` / `s`) | Adjust paddle WPM (`±1` WPM) |
-| `Ctrl+←/→` | Adjust PC sidetone volume (`±5%`) |
-| `Alt+↑/↓` | Adjust paddle BK-DELAY (`±100` ms) |
-| `Alt+Tab` | Cycle paddle keyer mode (`Ultimatic` → `Iambic-B` → `Iambic-A` → `Straight`) |
 | `q` / `Esc` / `Ctrl+C` | Quit (`Ctrl+D` is ignored while keyboard keyer is hidden) |
 
 ### When Keyboard Keyer is Visible (`Ctrl+K`)
@@ -74,10 +72,6 @@ cargo build --release
 |---|---|
 | `A-Z`, `0-9`, punctuation, `Space` | Type into keyboard buffer & key live (or local beep-only when TX OFF) |
 | `Backspace` | Delete last unsent queued character |
-| `↑` / `↓` (`PgUp` / `PgDn`) | Adjust speed (`±1` / `±5` WPM) for both paddle & keyboard |
-| `←` / `→` (`Shift+←/→`) | Adjust PC sidetone volume (`±5%` / `±10%`) |
-| `Shift+↑` / `Shift+↓` | Adjust paddle break-in delay (`±100` ms, default `500` ms) |
-| `Tab` | Cycle paddle keyer mode (`Ultimatic` → `Iambic-B` → `Iambic-A` → `Straight`) |
 | `Esc` / `Ctrl+C` | Abort current transmission immediately (does not quit or hide) |
 | `Ctrl+D` | Quit (only when input buffer is empty) |
 

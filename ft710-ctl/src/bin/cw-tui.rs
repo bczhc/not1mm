@@ -86,10 +86,6 @@ struct Cli {
     #[arg(long)]
     no_paddle: bool,
 
-    /// Paddle keyer mode: ultimatic, iambic-b, iambic-a, or straight
-    #[arg(long, default_value = "ultimatic")]
-    keyer_mode: String,
-
     /// Swap dit and dah paddles
     #[arg(long)]
     swap: bool,
@@ -374,7 +370,6 @@ struct App {
     keyboard_visible: bool,
     wpm: f64,
     bk_delay_ms: u64,
-    keyer_mode: PaddleMode,
     swap: bool,
     tx: bool,
     local_tx: bool,
@@ -419,7 +414,6 @@ impl App {
     fn new(
         cli: &Cli,
         endpoint: String,
-        keyer_mode: PaddleMode,
         sidetone_result: Result<(), String>,
         rx_error: Option<String>,
     ) -> Self {
@@ -436,7 +430,6 @@ impl App {
             keyboard_visible: cli.show_keyboard,
             wpm: cli.wpm.unwrap_or(20.0),
             bk_delay_ms: cli.bk_delay.unwrap_or(DEFAULT_BK_DELAY_MS),
-            keyer_mode,
             swap: cli.swap,
             tx: false,
             local_tx: false,
@@ -574,7 +567,7 @@ impl App {
                     self.wpm = wpm;
                     local_keyer.set_wpm(wpm);
                     if let Some(p) = paddle {
-                        p.update_config(wpm, self.keyer_mode);
+                        p.update_config(wpm, PaddleMode::Ultimatic);
                     }
                 }
                 ServerEvent::BkDelay(ms) => {
@@ -644,7 +637,7 @@ impl App {
             client.set_wpm(next);
             local_keyer.set_wpm(next);
             if let Some(p) = paddle {
-                p.update_config(next, self.keyer_mode);
+                p.update_config(next, PaddleMode::Ultimatic);
             }
             self.set_notice(format!("WPM: {}", format_wpm(next)));
         }
@@ -836,20 +829,17 @@ impl App {
             return;
         }
 
-        // Ctrl+K ALWAYS toggles Keyboard Keyer visibility regardless of mode.
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('k') {
-            self.keyboard_visible = !self.keyboard_visible;
-            self.set_notice(if self.keyboard_visible {
-                "Keyboard keyer shown (Ctrl+K to hide)"
-            } else {
-                "Keyboard keyer hidden (RX squelch keys active)"
-            });
-            return;
-        }
-
-        // Global Ctrl shortcuts that work identically in both modes.
+        // ── Unified global shortcuts (identical whether keyboard keyer is shown or hidden) ──
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
+                KeyCode::Char('q') => {
+                    self.should_quit = true;
+                    return;
+                }
+                KeyCode::Char('k') => {
+                    self.keyboard_visible = !self.keyboard_visible;
+                    return;
+                }
                 KeyCode::Char('b') => {
                     self.toggle_radio_tx(client, paddle, local_keyer, sidetone);
                     return;
@@ -869,7 +859,7 @@ impl App {
                         p.set_swap(self.swap);
                     }
                     self.set_notice(if self.swap {
-                        "Paddles swapped (dit <-> dah)"
+                        "Paddles swapped"
                     } else {
                         "Paddles normal"
                     });
@@ -885,38 +875,8 @@ impl App {
             }
         }
 
-        if self.keyboard_visible {
-            self.handle_key_keyboard_mode(key, client, paddle, local_keyer, sidetone);
-        } else {
-            self.handle_key_rx_mode(key, client, paddle, local_keyer, sidetone, rx_shared);
-        }
-    }
-
-    fn handle_key_keyboard_mode(
-        &mut self,
-        key: KeyEvent,
-        client: &ServerClient,
-        paddle: Option<&PaddleWorker>,
-        local_keyer: &LocalPracticeKeyer,
-        sidetone: &SidetoneControl,
-    ) {
-        if key.modifiers.contains(KeyModifiers::CONTROL) {
-            match key.code {
-                KeyCode::Char('c') => {
-                    self.abort_tx(client, paddle, local_keyer, sidetone);
-                }
-                KeyCode::Char('d') => {
-                    if self.active_buffer().is_empty() {
-                        self.should_quit = true;
-                    } else {
-                        self.set_notice("Input buffer not empty (Ctrl+C/Esc to abort first)");
-                    }
-                }
-                _ => {}
-            }
-            return;
-        }
-
+        // Unified arrows & Tab: ALWAYS control WPM, Sidetone Vol, BK-DELAY, and RX Squelch mode
+        // regardless of keyboard keyer visibility!
         if key.modifiers.contains(KeyModifiers::SHIFT) {
             match key.code {
                 KeyCode::Up => {
@@ -939,20 +899,76 @@ impl App {
             }
         }
 
-        match key.code {
-            KeyCode::Up => self.adjust_wpm(1.0, client, paddle, local_keyer),
-            KeyCode::Down => self.adjust_wpm(-1.0, client, paddle, local_keyer),
-            KeyCode::PageUp => self.adjust_wpm(5.0, client, paddle, local_keyer),
-            KeyCode::PageDown => self.adjust_wpm(-5.0, client, paddle, local_keyer),
-            KeyCode::Left => self.adjust_sidetone_volume(-5, sidetone),
-            KeyCode::Right => self.adjust_sidetone_volume(5, sidetone),
-            KeyCode::Tab => {
-                self.keyer_mode = self.keyer_mode.next();
-                if let Some(p) = paddle {
-                    p.update_config(self.wpm, self.keyer_mode);
+        if key.modifiers.is_empty() {
+            match key.code {
+                KeyCode::Up => {
+                    self.adjust_wpm(1.0, client, paddle, local_keyer);
+                    return;
                 }
-                self.set_notice(format!("Keyer mode: {}", self.keyer_mode.label()));
+                KeyCode::Down => {
+                    self.adjust_wpm(-1.0, client, paddle, local_keyer);
+                    return;
+                }
+                KeyCode::PageUp => {
+                    self.adjust_wpm(5.0, client, paddle, local_keyer);
+                    return;
+                }
+                KeyCode::PageDown => {
+                    self.adjust_wpm(-5.0, client, paddle, local_keyer);
+                    return;
+                }
+                KeyCode::Left => {
+                    self.adjust_sidetone_volume(-5, sidetone);
+                    return;
+                }
+                KeyCode::Right => {
+                    self.adjust_sidetone_volume(5, sidetone);
+                    return;
+                }
+                KeyCode::Tab => {
+                    if let Some(shared) = rx_shared {
+                        let cur = SquelchMode::from_u8(shared.mode.load(Ordering::Relaxed));
+                        shared.mode.store(cur.next().to_u8(), Ordering::Relaxed);
+                    }
+                    return;
+                }
+                _ => {}
             }
+        }
+
+        if self.keyboard_visible {
+            self.handle_key_keyboard_mode(key, client, paddle, local_keyer, sidetone);
+        } else {
+            self.handle_key_rx_mode(key, rx_shared);
+        }
+    }
+
+    fn handle_key_keyboard_mode(
+        &mut self,
+        key: KeyEvent,
+        client: &ServerClient,
+        paddle: Option<&PaddleWorker>,
+        local_keyer: &LocalPracticeKeyer,
+        sidetone: &SidetoneControl,
+    ) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            match key.code {
+                KeyCode::Char('c') => {
+                    self.abort_tx(client, paddle, local_keyer, sidetone);
+                }
+                KeyCode::Char('d') => {
+                    if self.active_buffer().is_empty() {
+                        self.should_quit = true;
+                    } else {
+                        self.set_notice("Buffer not empty");
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match key.code {
             KeyCode::Esc => {
                 self.abort_tx(client, paddle, local_keyer, sidetone);
             }
@@ -967,7 +983,7 @@ impl App {
             }
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::ALT) => {
                 if self.radio_tx_enabled && !self.connected {
-                    self.set_notice("Not connected to server (Ctrl+B for beep-only mode)");
+                    self.set_notice("Server disconnected (Ctrl+B for beep-only)");
                     return;
                 }
                 match normalize_char(c) {
@@ -981,7 +997,7 @@ impl App {
                         }
                     }
                     None => {
-                        self.set_notice(format!("Unsupported Morse char: '{c}'"));
+                        self.set_notice(format!("Unsupported char: '{c}'"));
                     }
                 }
             }
@@ -989,82 +1005,34 @@ impl App {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn handle_key_rx_mode(
-        &mut self,
-        key: KeyEvent,
-        client: &ServerClient,
-        paddle: Option<&PaddleWorker>,
-        local_keyer: &LocalPracticeKeyer,
-        sidetone: &SidetoneControl,
-        rx_shared: Option<&Arc<SharedRxAudio>>,
-    ) {
+    fn handle_key_rx_mode(&mut self, key: KeyEvent, rx_shared: Option<&Arc<SharedRxAudio>>) {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
-                // Hidden keyboard mode: Ctrl+C quits; Ctrl+D is intentionally ignored.
-                KeyCode::Char('c') | KeyCode::Char('q') => self.should_quit = true,
+                // Hidden keyboard mode: Ctrl+C quits; Ctrl+D is ignored.
+                KeyCode::Char('c') => self.should_quit = true,
                 KeyCode::Char('d') => {}
-                KeyCode::Up => self.adjust_wpm(1.0, client, paddle, local_keyer),
-                KeyCode::Down => self.adjust_wpm(-1.0, client, paddle, local_keyer),
-                KeyCode::Left => self.adjust_sidetone_volume(-5, sidetone),
-                KeyCode::Right => self.adjust_sidetone_volume(5, sidetone),
                 _ => {}
-            }
-            return;
-        }
-
-        if key.modifiers.contains(KeyModifiers::ALT) {
-            match key.code {
-                KeyCode::Up => self.adjust_bk_delay(BK_DELAY_STEP_MS as i64, client),
-                KeyCode::Down => self.adjust_bk_delay(-(BK_DELAY_STEP_MS as i64), client),
-                KeyCode::Tab => {
-                    self.keyer_mode = self.keyer_mode.next();
-                    if let Some(p) = paddle {
-                        p.update_config(self.wpm, self.keyer_mode);
-                    }
-                    self.set_notice(format!("Keyer mode: {}", self.keyer_mode.label()));
-                }
-                _ => {}
-            }
-            return;
-        }
-
-        if key.modifiers.contains(KeyModifiers::SHIFT) {
-            if let Some(shared) = rx_shared {
-                match key.code {
-                    KeyCode::Left => Self::adjust_rx_pitch(shared, -10),
-                    KeyCode::Right => Self::adjust_rx_pitch(shared, 10),
-                    KeyCode::Up => Self::adjust_rx_hang(shared, 100),
-                    KeyCode::Down => Self::adjust_rx_hang(shared, -100),
-                    _ => {}
-                }
             }
             return;
         }
 
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
-            KeyCode::Char('w') => self.adjust_wpm(1.0, client, paddle, local_keyer),
-            KeyCode::Char('s') => self.adjust_wpm(-1.0, client, paddle, local_keyer),
             _ => {
                 let Some(shared) = rx_shared else {
                     return;
                 };
                 match key.code {
-                    KeyCode::Right | KeyCode::Up => Self::adjust_rx_threshold(shared, false, true),
-                    KeyCode::Left | KeyCode::Down => {
-                        Self::adjust_rx_threshold(shared, false, false)
-                    }
-                    KeyCode::PageUp => Self::adjust_rx_threshold(shared, true, true),
-                    KeyCode::PageDown => Self::adjust_rx_threshold(shared, true, false),
-                    KeyCode::Char('[') => Self::adjust_rx_hang(shared, -50),
-                    KeyCode::Char(']') => Self::adjust_rx_hang(shared, 50),
+                    KeyCode::Char('[') => Self::adjust_rx_threshold(shared, false, false),
+                    KeyCode::Char(']') => Self::adjust_rx_threshold(shared, false, true),
+                    KeyCode::Char('{') => Self::adjust_rx_threshold(shared, true, false),
+                    KeyCode::Char('}') => Self::adjust_rx_threshold(shared, true, true),
+                    KeyCode::Char(',') => Self::adjust_rx_hang(shared, -50),
+                    KeyCode::Char('.') => Self::adjust_rx_hang(shared, 50),
+                    KeyCode::Char('<') => Self::adjust_rx_pitch(shared, -10),
+                    KeyCode::Char('>') => Self::adjust_rx_pitch(shared, 10),
                     KeyCode::Char('+') | KeyCode::Char('=') => Self::adjust_rx_gain(shared, 5),
                     KeyCode::Char('-') | KeyCode::Char('_') => Self::adjust_rx_gain(shared, -5),
-                    KeyCode::Tab => {
-                        let cur = SquelchMode::from_u8(shared.mode.load(Ordering::Relaxed));
-                        shared.mode.store(cur.next().to_u8(), Ordering::Relaxed);
-                    }
                     KeyCode::Char(' ') => {
                         shared.bypass.fetch_xor(true, Ordering::Relaxed);
                         shared.sync_indicators();
@@ -1221,10 +1189,10 @@ fn draw(
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(5),  // Unified Header
-                Constraint::Length(11), // RX Squelch Panel
+                Constraint::Length(10), // RX Squelch Panel
                 Constraint::Min(4),     // Sent / Decoded
                 Constraint::Length(4),  // Keyboard Input Buffer
-                Constraint::Length(2),  // Footer
+                Constraint::Length(1),  // Footer
             ])
             .split(f.area())
     } else {
@@ -1232,8 +1200,8 @@ fn draw(
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(5), // Unified Header
-                Constraint::Min(11),   // RX Squelch Panel
-                Constraint::Length(4), // Footer
+                Constraint::Min(10),   // RX Squelch Panel
+                Constraint::Length(1), // Footer
             ])
             .split(f.area())
     };
@@ -1322,11 +1290,6 @@ fn draw(
             Style::default().fg(Color::Green),
         )
     };
-
-    let keyer_mode_span = Span::styled(
-        format!(" {} ", app.keyer_mode.label()),
-        Style::default().fg(Color::Magenta),
-    );
 
     let rig_text = if app.rig_freq.is_empty() && app.rig_mode.is_empty() {
         " Rig: -- ".to_string()
@@ -1566,9 +1529,9 @@ fn draw(
     };
 
     let kb_badge = if app.keyboard_visible {
-        " [KB: ON] "
+        " [KB] "
     } else {
-        " [KB: HIDDEN · Ctrl+K] "
+        ""
     };
 
     let header = Paragraph::new(vec![
@@ -1585,8 +1548,6 @@ fn draw(
             sep.clone(),
             tone_span,
             sep.clone(),
-            keyer_mode_span,
-            sep.clone(),
             rig_span,
         ]),
         row2,
@@ -1595,7 +1556,7 @@ fn draw(
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title(format!(" ft710-ctl :: cw-tui {kb_badge}"))
+            .title(format!(" cw-tui{kb_badge}"))
             .border_style(Style::default().fg(Color::DarkGray)),
     );
     f.render_widget(header, chunks[0]);
@@ -1864,40 +1825,30 @@ fn draw_rx_panel(
     ));
     let hang_line = Line::from(hang_spans);
 
-    // Gate meter (line index 7 -> panel.y + 8)
-    let gate_fill = (gate_gain.clamp(0.0, 1.0) * sub_bar_w as f32).round() as usize;
-    let gate_bar = format!(
-        "[{}{}] {:3.0}%",
-        "█".repeat(gate_fill),
-        "░".repeat(sub_bar_w.saturating_sub(gate_fill)),
-        gate_gain * 100.0
-    );
-    let mut gate_spans = vec![
-        Span::styled("Gate: ", Style::default().fg(Color::Gray)),
-        Span::styled(
-            gate_bar,
-            Style::default().fg(if params.mute {
-                Color::Red
-            } else if gate_gain > 0.5 {
-                Color::Green
-            } else if gate_gain > 0.01 {
-                Color::Yellow
-            } else {
-                Color::DarkGray
-            }),
-        ),
-    ];
-    if params.mute {
-        gate_spans.push(Span::styled(
-            " (MUTED)",
-            Style::default()
-                .fg(Color::Red)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-    let gate_line = Line::from(gate_spans);
+    // Compact inline Gate meter (placed on the right of stats_line)
+    const MINI_GATE_W: usize = 8;
+    let gate_fill = (gate_gain.clamp(0.0, 1.0) * MINI_GATE_W as f32).round() as usize;
+    let gate_mini = if params.mute {
+        format!("[{}] MUTE", "░".repeat(MINI_GATE_W))
+    } else {
+        format!(
+            "[{}{}] {:3.0}%",
+            "█".repeat(gate_fill),
+            "░".repeat(MINI_GATE_W.saturating_sub(gate_fill)),
+            gate_gain * 100.0
+        )
+    };
+    let gate_color = if params.mute {
+        Color::Red
+    } else if gate_gain > 0.5 {
+        Color::Green
+    } else if gate_gain > 0.01 {
+        Color::Yellow
+    } else {
+        Color::DarkGray
+    };
 
-    // Clickable Floor toggle (line index 8 -> panel.y + 9)
+    // Clickable Floor toggle (line index 7 -> panel.y + 8)
     let floor_label = Span::styled("Floor:", Style::default().fg(Color::Gray));
     let floor_off_span = if !params.soft_dim {
         Span::styled(
@@ -1923,7 +1874,7 @@ fn draw_rx_panel(
         Span::styled("  -20dB  ", Style::default().fg(Color::DarkGray))
     };
 
-    let floor_y = panel.y.saturating_add(9);
+    let floor_y = panel.y.saturating_add(8);
     let floor_off_x = inner_x
         .saturating_add(floor_label.width() as u16)
         .saturating_add(1);
@@ -1955,29 +1906,31 @@ fn draw_rx_panel(
         floor_off_span,
         floor_gap,
         floor_dim_span,
-        Span::styled("  (click to toggle)", Style::default().fg(Color::DarkGray)),
     ]);
 
     let stats_line = Line::from(vec![
-        Span::styled("CW Purity: ", Style::default().fg(Color::Gray)),
+        Span::styled("Purity: ", Style::default().fg(Color::Gray)),
         Span::styled(
             format!("{purity_pct:5.1}%"),
             Style::default()
                 .fg(if gate_open { Color::Green } else { Color::Cyan })
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw("    "),
-        Span::styled("Peak Bin: ", Style::default().fg(Color::Gray)),
+        Span::raw("   "),
+        Span::styled("Peak: ", Style::default().fg(Color::Gray)),
         Span::styled(
             format!("{peak_hz:4} Hz"),
             Style::default().fg(Color::Magenta),
         ),
-        Span::raw("    "),
-        Span::styled("Input Level: ", Style::default().fg(Color::Gray)),
+        Span::raw("   "),
+        Span::styled("Level: ", Style::default().fg(Color::Gray)),
         Span::styled(
             format!("{level_db:6.1} dBFS"),
             Style::default().fg(Color::White),
         ),
+        Span::raw("   "),
+        Span::styled("Gate: ", Style::default().fg(Color::Gray)),
+        Span::styled(gate_mini, Style::default().fg(gate_color)),
     ]);
 
     let border_color = if app.keyboard_visible {
@@ -1990,12 +1943,6 @@ fn draw_rx_panel(
         Color::Cyan
     };
 
-    let title = if app.keyboard_visible {
-        " RX CW Squelch (mouse active · Ctrl+K to return keyboard focus) "
-    } else {
-        " RX CW Tone Purity & Squelch (←/→ or drag sliders · Ctrl+K for Keyboard Keyer) "
-    };
-
     let body = Paragraph::new(vec![
         stats_line,
         scale_line,
@@ -2004,13 +1951,12 @@ fn draw_rx_panel(
         Line::raw(""),
         vol_line,
         hang_line,
-        gate_line,
         floor_line,
     ])
     .block(
         Block::default()
             .borders(Borders::ALL)
-            .title(title)
+            .title(" RX CW Squelch ")
             .border_style(Style::default().fg(border_color)),
     );
     f.render_widget(body, panel);
@@ -2092,20 +2038,14 @@ fn draw_keyboard_panels(f: &mut Frame, sent_rect: Rect, buf_rect: Rect, app: &Ap
 
     let buf_title = if !app.radio_tx_enabled {
         if active_buf.is_empty() {
-            " Keyboard Input Buffer [BEEP ONLY — Radio TX OFF (Ctrl+B)] ".to_string()
+            " Keyboard Input [BEEP ONLY] ".to_string()
         } else {
-            format!(
-                " Keyboard Input Buffer [BEEP ONLY — {} queued] ",
-                active_buf.chars().count()
-            )
+            format!(" Keyboard Input [BEEP ONLY · {}] ", active_buf.chars().count())
         }
     } else if active_buf.is_empty() {
-        " Keyboard Input Buffer (type to key live · Ctrl+K to hide) ".to_string()
+        " Keyboard Input ".to_string()
     } else {
-        format!(
-            " Keyboard Input Buffer ({} queued · Ctrl+K to hide) ",
-            active_buf.chars().count()
-        )
+        format!(" Keyboard Input ({}) ", active_buf.chars().count())
     };
 
     let mut buf_spans: Vec<Span> = Vec::new();
@@ -2173,63 +2113,25 @@ fn draw_keyboard_panels(f: &mut Frame, sent_rect: Rect, buf_rect: Rect, app: &Ap
 }
 
 fn draw_footer(f: &mut Frame, rect: Rect, app: &App) {
-    if app.keyboard_visible {
-        let line1 = if let Some(msg) = app.active_notice() {
-            Line::from(vec![
-                Span::styled(
-                    format!(" {msg} "),
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    " │ Ctrl+K: Hide KB │ ↑/↓: WPM │ ←/→: Tone Vol │ S-↑/↓: BK │ Ctrl+B: TX │ Ctrl+C/Esc: Abort │ Ctrl+D: Quit",
-                    Style::default().fg(Color::DarkGray),
-                ),
-            ])
-        } else {
-            Line::from(Span::styled(
-                " Ctrl+K: Hide KB │ ↑/↓: WPM │ ←/→: Tone Vol │ S-↑/↓: BK │ Tab: Mode │ Ctrl+B: TX │ Ctrl+M: Mute Tone │ Ctrl+C/Esc: Abort │ Ctrl+D: Quit",
-                Style::default().fg(Color::Gray),
-            ))
-        };
-        let line2 = Line::from(Span::styled(
-            " Mouse: drag RX Threshold/Vol/Hang sliders or click Floor / SOUND / DOT / BYPASS",
+    let line = if let Some(msg) = app.active_notice() {
+        Line::from(Span::styled(
+            format!(" {msg}"),
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ))
+    } else if app.keyboard_visible {
+        Line::from(Span::styled(
+            " ↑/↓ WPM │ ←/→ Tone │ S-↑/↓ BK │ Tab Mode │ Ctrl+B TX │ Ctrl+K Hide KB │ Ctrl+Q Quit",
             Style::default().fg(Color::DarkGray),
-        ));
-        f.render_widget(Paragraph::new(vec![line1, line2]), rect);
+        ))
     } else {
-        let line1 = if let Some(msg) = app.active_notice() {
-            Line::from(vec![
-                Span::styled(
-                    format!(" {msg} "),
-                    Style::default()
-                        .fg(Color::Yellow)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    " │ Ctrl+K: Keyboard Keyer │ ←/→: Thresh │ S-↑/↓: Hang │ +/-: Vol │ Space: Bypass │ m: Mute │ o: Dot",
-                    Style::default().fg(Color::Gray),
-                ),
-            ])
-        } else {
-            Line::from(Span::styled(
-                " Ctrl+K: Keyboard Keyer │ ←/→: Thresh │ S-↑/↓ or [/]: Hang │ +/-: RX Vol │ Space: Bypass │ m: Mute │ o: Dot │ Tab: Mode",
-                Style::default().fg(Color::Gray),
-            ))
-        };
-        let line2 = Line::from(Span::styled(
-            " Ctrl+B: Radio TX │ Ctrl+↑/↓ (w/s): WPM │ Ctrl+←/→: Tone Vol │ Alt+↑/↓: BK │ Ctrl+M: Mute Tone │ q/Esc/Ctrl+C: Quit",
+        Line::from(Span::styled(
+            " ↑/↓ WPM │ ←/→ Tone │ S-↑/↓ BK │ Space Byp │ m Mute │ o Dot │ +/- Vol │ [/] Thr │ ,/. Hang │ Ctrl+B TX │ Ctrl+K KB │ Ctrl+Q Quit",
             Style::default().fg(Color::DarkGray),
-        ));
-        let controls = Paragraph::new(vec![line1, line2]).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(" Controls ")
-                .border_style(Style::default().fg(Color::DarkGray)),
-        );
-        f.render_widget(controls, rect);
-    }
+        ))
+    };
+    f.render_widget(Paragraph::new(line), rect);
 }
 
 // ── Headless mode ──────────────────────────────────────────────────────────────
@@ -2314,17 +2216,6 @@ fn main() -> io::Result<()> {
         std::process::exit(1);
     }
 
-    let keyer_mode = match PaddleMode::parse(&cli.keyer_mode) {
-        Some(m) => m,
-        None => {
-            eprintln!(
-                "unknown --keyer-mode {} (expected ultimatic, iambic-b, iambic-a, or straight)",
-                cli.keyer_mode
-            );
-            std::process::exit(1);
-        }
-    };
-
     let squelch_mode = match cli.squelch_mode.to_ascii_lowercase().as_str() {
         "purity" => SquelchMode::Purity,
         "narrow" => SquelchMode::Narrow,
@@ -2370,7 +2261,7 @@ fn main() -> io::Result<()> {
         Some(PaddleWorker::spawn(
             cli.paddle.clone(),
             initial_wpm,
-            keyer_mode,
+            PaddleMode::Ultimatic,
             cli.swap,
             !cli.no_tx,
             sidetone_ctrl.clone(),
@@ -2431,7 +2322,7 @@ fn main() -> io::Result<()> {
             default_hook(info);
         }));
 
-        let mut app = App::new(&cli, endpoint, keyer_mode, sidetone_res, rx_error);
+        let mut app = App::new(&cli, endpoint, sidetone_res, rx_error);
         let mut guard = TerminalGuard::new()?;
 
         while !app.should_quit {

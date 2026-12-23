@@ -46,6 +46,8 @@ const SILENCE_POWER_FLOOR: f32 = 1e-7;
 /// Smooth audio gate ramp times (seconds) to prevent clicks.
 const ATTACK_SEC: f32 = 0.003; // 3 ms
 const RELEASE_SEC: f32 = 0.045; // 45 ms
+/// Smooth output volume/gain slew time constant (seconds) to prevent zipper noise.
+const GAIN_SMOOTH_SEC: f32 = 0.010; // 10 ms
 
 /// Hysteresis below threshold for holding an already-open gate.
 const PURITY_HYSTERESIS_PCT: f32 = 5.0;
@@ -163,6 +165,7 @@ pub struct CwSquelch {
     avg_alpha: f32,
     attack_step: f32,
     release_step: f32,
+    gain_alpha: f32,
 
     bins: [QuadBin; 5],
     total_p1: f32,
@@ -177,6 +180,7 @@ pub struct CwSquelch {
     gate_open: bool,
     hang_remaining: usize,
     gate_gain: f32,
+    smoothed_output_gain: f32,
     meter_purity: f32,
 }
 
@@ -187,6 +191,7 @@ impl CwSquelch {
         let avg_alpha = 1.0 - (-1.0 / (sr * POWER_AVG_SEC)).exp();
         let attack_step = 1.0 / (sr * ATTACK_SEC).max(1.0);
         let release_step = 1.0 / (sr * RELEASE_SEC).max(1.0);
+        let gain_alpha = 1.0 - (-1.0 / (sr * GAIN_SMOOTH_SEC)).exp();
 
         // Exact DC group delay of 2 cascaded 1-pole LPFs: 2 * (1 - alpha) / alpha samples.
         let delay_len = ((2.0 * (1.0 - lpf_alpha) / lpf_alpha).round() as usize).max(1);
@@ -198,6 +203,7 @@ impl CwSquelch {
             avg_alpha,
             attack_step,
             release_step,
+            gain_alpha,
             bins: std::array::from_fn(|_| QuadBin::default()),
             total_p1: 0.0,
             total_p2: 0.0,
@@ -208,6 +214,7 @@ impl CwSquelch {
             gate_open: false,
             hang_remaining: 0,
             gate_gain: 0.0,
+            smoothed_output_gain: 1.0,
             meter_purity: 0.0,
         }
     }
@@ -296,6 +303,9 @@ impl CwSquelch {
                 peak_bin
             };
 
+            self.smoothed_output_gain +=
+                self.gain_alpha * (params.output_gain - self.smoothed_output_gain);
+
             if self.warmup_samples > 0 {
                 // Only count down warmup once delayed audio has actually arrived (prevents
                 // false-open overshoot when PipeWire/PulseAudio starts with initial silence).
@@ -304,7 +314,7 @@ impl CwSquelch {
                 }
                 last_threshold_hit = false;
                 *s = if params.bypass && !params.mute {
-                    (x_delayed * params.output_gain).clamp(-1.0, 1.0)
+                    (x_delayed * self.smoothed_output_gain).clamp(-1.0, 1.0)
                 } else {
                     0.0
                 };
@@ -365,7 +375,7 @@ impl CwSquelch {
                 self.gate_gain = (self.gate_gain - self.release_step).max(target_gain);
             }
 
-            *s = (x_delayed * self.gate_gain * params.output_gain).clamp(-1.0, 1.0);
+            *s = (x_delayed * self.gate_gain * self.smoothed_output_gain).clamp(-1.0, 1.0);
         }
 
         // Gentle display smoothing (fast rise, smooth decay) so the TUI meter is pleasant to read

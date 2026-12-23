@@ -108,9 +108,13 @@ struct Cli {
     #[arg(long, default_value_t = DEFAULT_DOT_MARGIN_PX)]
     dot_margin: i32,
 
-    /// Output linear gain multiplier
+    /// Output linear gain multiplier (0.0..=4.0; overridden by --volume if set)
     #[arg(short, long, default_value_t = 1.0)]
     gain: f32,
+
+    /// Initial output volume in percent (0..=200; overrides --gain)
+    #[arg(long)]
+    volume: Option<u32>,
 
     /// Run without TUI (plain console mode)
     #[arg(long)]
@@ -179,7 +183,10 @@ impl SharedAudio {
             muted: AtomicBool::new(cli.mute),
             soft_dim: AtomicBool::new(false),
             overlay_enabled: AtomicBool::new(!cli.no_overlay),
-            gain_x100: AtomicU32::new((cli.gain.clamp(0.0, 4.0) * 100.0).round() as u32),
+            gain_x100: AtomicU32::new(match cli.volume {
+                Some(v) => v.min(400),
+                None => (cli.gain.clamp(0.0, 4.0) * 100.0).round() as u32,
+            }),
             running: AtomicBool::new(true),
 
             purity_x10: AtomicU32::new(0),
@@ -558,13 +565,17 @@ impl Drop for TerminalGuard {
 enum DragTarget {
     None,
     Threshold,
+    Volume,
     Hang,
 }
+
+const MAX_VOL_SLIDER_PCT: u32 = 200;
 
 struct TuiApp {
     source: String,
     sink: String,
     slider_area: Rect,
+    vol_area: Rect,
     hang_area: Rect,
     floor_label_area: Rect,
     floor_off_area: Rect,
@@ -581,6 +592,7 @@ impl TuiApp {
             source,
             sink,
             slider_area: Rect::default(),
+            vol_area: Rect::default(),
             hang_area: Rect::default(),
             floor_label_area: Rect::default(),
             floor_off_area: Rect::default(),
@@ -689,6 +701,20 @@ impl TuiApp {
         shared.gain_x100.store(next, Ordering::Relaxed);
     }
 
+    fn set_volume_from_column(&self, col: u16, shared: &SharedAudio) {
+        if self.vol_area.width < 2 {
+            return;
+        }
+        let rel = col
+            .saturating_sub(self.vol_area.x)
+            .min(self.vol_area.width - 1);
+        let frac = rel as f32 / (self.vol_area.width - 1) as f32;
+        let pct = frac * MAX_VOL_SLIDER_PCT as f32;
+        // Snap to 5% steps for clean mouse dragging
+        let snapped = ((pct / 5.0).round() as u32 * 5).min(MAX_VOL_SLIDER_PCT);
+        shared.gain_x100.store(snapped, Ordering::Relaxed);
+    }
+
     fn handle_key(&mut self, key: KeyEvent, shared: &SharedAudio) {
         if key.kind != KeyEventKind::Press {
             return;
@@ -722,8 +748,8 @@ impl TuiApp {
             KeyCode::PageDown => Self::adjust_threshold(shared, true, false),
             KeyCode::Char('[') => Self::adjust_hang(shared, -50),
             KeyCode::Char(']') => Self::adjust_hang(shared, 50),
-            KeyCode::Char('+') | KeyCode::Char('=') => Self::adjust_gain(shared, 10),
-            KeyCode::Char('-') => Self::adjust_gain(shared, -10),
+            KeyCode::Char('+') | KeyCode::Char('=') => Self::adjust_gain(shared, 5),
+            KeyCode::Char('-') | KeyCode::Char('_') => Self::adjust_gain(shared, -5),
             KeyCode::Tab => {
                 let cur = SquelchMode::from_u8(shared.mode.load(Ordering::Relaxed));
                 shared.mode.store(cur.next().to_u8(), Ordering::Relaxed);
@@ -749,6 +775,10 @@ impl TuiApp {
         let in_thresh_x = mouse.column >= self.slider_area.x
             && mouse.column < self.slider_area.x.saturating_add(self.slider_area.width);
 
+        let in_vol_y = mouse.row == self.vol_area.y;
+        let in_vol_x = mouse.column >= self.vol_area.x
+            && mouse.column < self.vol_area.x.saturating_add(self.vol_area.width);
+
         let in_hang_y = mouse.row == self.hang_area.y;
         let in_hang_x = mouse.column >= self.hang_area.x
             && mouse.column < self.hang_area.x.saturating_add(self.hang_area.width);
@@ -766,6 +796,9 @@ impl TuiApp {
                 } else if Self::rect_contains(self.dot_area, mouse.column, mouse.row) {
                     shared.overlay_enabled.fetch_xor(true, Ordering::Relaxed);
                     shared.sync_overlay();
+                } else if in_vol_x && in_vol_y {
+                    self.dragging = DragTarget::Volume;
+                    self.set_volume_from_column(mouse.column, shared);
                 } else if in_hang_x && in_hang_y {
                     self.dragging = DragTarget::Hang;
                     self.set_hang_from_column(mouse.column, shared);
@@ -776,6 +809,7 @@ impl TuiApp {
             }
             MouseEventKind::Drag(MouseButton::Left) => match self.dragging {
                 DragTarget::Threshold => self.set_threshold_from_column(mouse.column, shared),
+                DragTarget::Volume => self.set_volume_from_column(mouse.column, shared),
                 DragTarget::Hang => self.set_hang_from_column(mouse.column, shared),
                 DragTarget::None => {}
             },
@@ -783,14 +817,18 @@ impl TuiApp {
                 self.dragging = DragTarget::None;
             }
             MouseEventKind::ScrollUp => {
-                if in_hang_y {
+                if in_vol_y {
+                    Self::adjust_gain(shared, 5);
+                } else if in_hang_y {
                     Self::adjust_hang(shared, 50);
                 } else {
                     Self::adjust_threshold(shared, false, true);
                 }
             }
             MouseEventKind::ScrollDown => {
-                if in_hang_y {
+                if in_vol_y {
+                    Self::adjust_gain(shared, -5);
+                } else if in_hang_y {
                     Self::adjust_hang(shared, -50);
                 } else {
                     Self::adjust_threshold(shared, false, false);
@@ -820,7 +858,7 @@ fn draw(f: &mut Frame, app: &mut TuiApp, shared: &SharedAudio) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(4),
-            Constraint::Min(10),
+            Constraint::Min(11),
             Constraint::Length(4),
         ])
         .split(f.area());
@@ -887,9 +925,14 @@ fn draw(f: &mut Frame, app: &mut TuiApp, shared: &SharedAudio) {
             .fg(Color::Blue)
             .add_modifier(Modifier::BOLD),
     );
+    let vol_pct = (params.output_gain * 100.0).round() as u32;
     let gain_span = Span::styled(
-        format!(" Gain: {:.1}x ", params.output_gain),
-        Style::default().fg(Color::White),
+        format!(" Vol: {vol_pct}% "),
+        Style::default().fg(if params.mute {
+            Color::DarkGray
+        } else {
+            Color::White
+        }),
     );
     let dot_span = if !overlay_available {
         Span::styled(" ○ DOT:N/A ", Style::default().fg(Color::DarkGray))
@@ -1066,98 +1109,78 @@ fn draw(f: &mut Frame, app: &mut TuiApp, shared: &SharedAudio) {
         Style::default().fg(Color::DarkGray),
     ));
 
-    let gate_fill = (gate_gain.clamp(0.0, 1.0) * bar_width as f32).round() as usize;
-    let gate_bar = format!(
-        "[{}{}] {:3.0}%",
-        "█".repeat(gate_fill),
-        "░".repeat(bar_width.saturating_sub(gate_fill)),
-        gate_gain * 100.0
-    );
-    let mut gate_spans = vec![
-        Span::styled("Gate: ", Style::default().fg(Color::Gray)),
-        Span::styled(
-            gate_bar,
-            Style::default().fg(if params.mute {
-                Color::Red
-            } else if gate_gain > 0.5 {
-                Color::Green
-            } else if gate_gain > 0.01 {
+    let sub_bar_w = bar_width.saturating_sub(6).max(10);
+
+    // Interactive Volume slider bar (line index 5 inside panel -> panel.y + 6)
+    let vol_frac = (vol_pct as f32 / MAX_VOL_SLIDER_PCT as f32).clamp(0.0, 1.0);
+    let vol_col = ((vol_frac * (sub_bar_w.saturating_sub(1)) as f32).round() as usize)
+        .min(sub_bar_w.saturating_sub(1));
+    let unity_col = (((100.0 / MAX_VOL_SLIDER_PCT as f32) * (sub_bar_w.saturating_sub(1)) as f32)
+        .round() as usize)
+        .min(sub_bar_w.saturating_sub(1));
+
+    app.vol_area = Rect {
+        x: inner_x.saturating_add(7), // after "Vol:  ["
+        y: panel.y.saturating_add(6),
+        width: sub_bar_w as u16,
+        height: 1,
+    };
+
+    let mut vol_spans = Vec::with_capacity(sub_bar_w + 6);
+    vol_spans.push(Span::styled("Vol:  ", Style::default().fg(Color::Gray)));
+    vol_spans.push(Span::styled("[", Style::default().fg(Color::DarkGray)));
+    for i in 0..sub_bar_w {
+        if i == vol_col {
+            vol_spans.push(Span::styled(
+                "┃",
+                Style::default()
+                    .fg(if params.mute {
+                        Color::Red
+                    } else {
+                        Color::Yellow
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else if i < vol_col {
+            let fill_color = if params.mute {
+                Color::DarkGray
+            } else if i > unity_col {
                 Color::Yellow
             } else {
+                Color::Green
+            };
+            vol_spans.push(Span::styled("━", Style::default().fg(fill_color)));
+        } else if i == unity_col {
+            vol_spans.push(Span::styled("│", Style::default().fg(Color::DarkGray)));
+        } else {
+            vol_spans.push(Span::styled("─", Style::default().fg(Color::DarkGray)));
+        }
+    }
+    vol_spans.push(Span::styled("] ", Style::default().fg(Color::DarkGray)));
+    vol_spans.push(Span::styled(
+        format!("{vol_pct:3}%"),
+        Style::default()
+            .fg(if params.mute {
                 Color::DarkGray
-            }),
-        ),
-    ];
+            } else if vol_pct > 100 {
+                Color::Yellow
+            } else {
+                Color::Green
+            })
+            .add_modifier(Modifier::BOLD),
+    ));
     if params.mute {
-        gate_spans.push(Span::styled(
+        vol_spans.push(Span::styled(
             " (MUTED)",
             Style::default()
                 .fg(Color::Red)
                 .add_modifier(Modifier::BOLD),
         ));
     }
-    let gate_line = Line::from(gate_spans);
+    let vol_line = Line::from(vol_spans);
 
-    // Clickable Closed-Floor toggle line (line index 7 inside panel -> panel.y + 8)
-    let floor_label = Span::styled("Floor: ", Style::default().fg(Color::Gray));
-    let floor_off_span = if !params.soft_dim {
-        Span::styled(
-            "[ -∞dB ]",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled("  -∞dB  ", Style::default().fg(Color::DarkGray))
-    };
-    let floor_gap = Span::raw(" ");
-    let floor_dim_span = if params.soft_dim {
-        Span::styled(
-            "[ -20dB ]",
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled("  -20dB  ", Style::default().fg(Color::DarkGray))
-    };
-
-    let floor_y = panel.y.saturating_add(8);
-    let floor_off_x = inner_x.saturating_add(floor_label.width() as u16);
-    let floor_dim_x = floor_off_x
-        .saturating_add(floor_off_span.width() as u16)
-        .saturating_add(floor_gap.width() as u16);
-    app.floor_label_area = Rect {
-        x: inner_x,
-        y: floor_y,
-        width: floor_label.width() as u16,
-        height: 1,
-    };
-    app.floor_off_area = Rect {
-        x: floor_off_x,
-        y: floor_y,
-        width: floor_off_span.width() as u16,
-        height: 1,
-    };
-    app.floor_dim_area = Rect {
-        x: floor_dim_x,
-        y: floor_y,
-        width: floor_dim_span.width() as u16,
-        height: 1,
-    };
-
-    let floor_line = Line::from(vec![
-        floor_label,
-        floor_off_span,
-        floor_gap,
-        floor_dim_span,
-        Span::styled("  (click to toggle)", Style::default().fg(Color::DarkGray)),
-    ]);
-
-    // Interactive Hang Time slider bar (line index 5 inside panel -> panel.y + 6)
-    let hang_bar_w = bar_width.saturating_sub(6).max(10);
+    // Interactive Hang Time slider bar (line index 6 inside panel -> panel.y + 7)
+    let hang_bar_w = sub_bar_w;
     let hang_frac =
         ((params.hang_ms - MIN_HANG_MS) as f32 / (MAX_HANG_MS - MIN_HANG_MS) as f32).clamp(0.0, 1.0);
     let hang_col = ((hang_frac * (hang_bar_w.saturating_sub(1)) as f32).round() as usize)
@@ -1165,7 +1188,7 @@ fn draw(f: &mut Frame, app: &mut TuiApp, shared: &SharedAudio) {
 
     app.hang_area = Rect {
         x: inner_x.saturating_add(7), // after "Hang: ["
-        y: panel.y.saturating_add(6),
+        y: panel.y.saturating_add(7),
         width: hang_bar_w as u16,
         height: 1,
     };
@@ -1195,6 +1218,100 @@ fn draw(f: &mut Frame, app: &mut TuiApp, shared: &SharedAudio) {
             .add_modifier(Modifier::BOLD),
     ));
     let hang_line = Line::from(hang_spans);
+
+    // Gate meter bar (line index 7 inside panel -> panel.y + 8)
+    let gate_fill = (gate_gain.clamp(0.0, 1.0) * sub_bar_w as f32).round() as usize;
+    let gate_bar = format!(
+        "[{}{}] {:3.0}%",
+        "█".repeat(gate_fill),
+        "░".repeat(sub_bar_w.saturating_sub(gate_fill)),
+        gate_gain * 100.0
+    );
+    let mut gate_spans = vec![
+        Span::styled("Gate: ", Style::default().fg(Color::Gray)),
+        Span::styled(
+            gate_bar,
+            Style::default().fg(if params.mute {
+                Color::Red
+            } else if gate_gain > 0.5 {
+                Color::Green
+            } else if gate_gain > 0.01 {
+                Color::Yellow
+            } else {
+                Color::DarkGray
+            }),
+        ),
+    ];
+    if params.mute {
+        gate_spans.push(Span::styled(
+            " (MUTED)",
+            Style::default()
+                .fg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    let gate_line = Line::from(gate_spans);
+
+    // Clickable Closed-Floor toggle line (line index 8 inside panel -> panel.y + 9)
+    let floor_label = Span::styled("Floor:", Style::default().fg(Color::Gray));
+    let floor_off_span = if !params.soft_dim {
+        Span::styled(
+            "[ -∞dB ]",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled("  -∞dB  ", Style::default().fg(Color::DarkGray))
+    };
+    let floor_gap = Span::raw(" ");
+    let floor_dim_span = if params.soft_dim {
+        Span::styled(
+            "[ -20dB ]",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled("  -20dB  ", Style::default().fg(Color::DarkGray))
+    };
+
+    let floor_y = panel.y.saturating_add(9);
+    let floor_off_x = inner_x
+        .saturating_add(floor_label.width() as u16)
+        .saturating_add(1);
+    let floor_dim_x = floor_off_x
+        .saturating_add(floor_off_span.width() as u16)
+        .saturating_add(floor_gap.width() as u16);
+    app.floor_label_area = Rect {
+        x: inner_x,
+        y: floor_y,
+        width: floor_label.width() as u16,
+        height: 1,
+    };
+    app.floor_off_area = Rect {
+        x: floor_off_x,
+        y: floor_y,
+        width: floor_off_span.width() as u16,
+        height: 1,
+    };
+    app.floor_dim_area = Rect {
+        x: floor_dim_x,
+        y: floor_y,
+        width: floor_dim_span.width() as u16,
+        height: 1,
+    };
+
+    let floor_line = Line::from(vec![
+        floor_label,
+        Span::raw(" "),
+        floor_off_span,
+        floor_gap,
+        floor_dim_span,
+        Span::styled("  (click to toggle)", Style::default().fg(Color::DarkGray)),
+    ]);
 
     let stats_line = Line::from(vec![
         Span::styled("CW Purity: ", Style::default().fg(Color::Gray)),
@@ -1232,6 +1349,7 @@ fn draw(f: &mut Frame, app: &mut TuiApp, shared: &SharedAudio) {
         Line::from(meter_spans),
         pointer_line,
         Line::raw(""),
+        vol_line,
         hang_line,
         gate_line,
         floor_line,
@@ -1251,7 +1369,7 @@ fn draw(f: &mut Frame, app: &mut TuiApp, shared: &SharedAudio) {
             Style::default().fg(Color::Gray),
         )),
         Line::from(Span::styled(
-            " Shift+←/→: Pitch (±10 Hz) │ Tab: Mode │ Space: Bypass │ m: Mute │ o: Dot │ +/-: Gain │ q: Quit",
+            " Shift+←/→: Pitch (±10 Hz) │ Tab: Mode │ Space: Bypass │ m: Mute │ o: Dot │ +/-: Vol (±5%) │ q: Quit",
             Style::default().fg(Color::DarkGray),
         )),
     ])

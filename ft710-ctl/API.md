@@ -5,7 +5,7 @@
 It supports two complementary client styles over the same port:
 
 1. **Request/Reply (one-shot batch keying + CAT)** — used by `not1mm` or simple scripts (`nc`, Python `socket`).
-2. **Streaming + Push Events** — used by `morse-keyer` TUI and live keyboard keyers, where characters are appended continuously and the server pushes real-time buffer/completion/key/PTT/WPM updates.
+2. **Streaming + Push Events** — used by `cw-tui` and live keyboard keyers, where characters are appended continuously and the server pushes real-time buffer/completion/key/PTT/WPM updates.
 
 ---
 
@@ -154,7 +154,7 @@ Immediately stop keying, clear the entire transmit buffer, and release both key 
 ```
 
 #### `\key <0|1>`
-Directly control the CW carrier line in real time (used by physical paddles / external keyers such as `morse-keyer` + Pico paddle interface).
+Directly control the CW carrier line in real time (used by physical paddles / external keyers such as `cw-tui` + Pico paddle interface).
 
 - **Accepted arguments**: `1` / `on` / `down` (key down); `0` / `off` / `up` (key up).
 - **Behavior**:

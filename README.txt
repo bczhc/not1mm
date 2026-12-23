@@ -5,14 +5,16 @@ Changes:
 - flrig sucks. Use bundled `ft710-ctl` (ft710-ctl/), a pure Rust toolkit for Yaesu FT-710:
   - `server`: TCP CW keyer + FT-710 CAT daemon replacing flrig/rigctl/rigctld; CW keyed via
     serial PTT (RTS) + key (DTR) in manual CW mode (no break-in hang for macros, no per-character
-    relay clicking), with streaming queue, real-time `\key` + adjustable BK-DELAY, push events,
-    `-v` verbose logging, and API docs (ft710-ctl/API.md).
-  - `morse-keyer`: TUI CW keyer combining live keyboard keying (buffer drains character-by-character),
-    Pico paddle interface (auto-detected, `keyer-lib` two-stage debouncer + Ultimatic/Iambic/Straight),
-    low-latency click-free PC sidetone (`cpal`), and live WPM / BK-DELAY controls.
-  - `rig-audio`: standalone ultra-low-latency PipeWire/PulseAudio audio pass-through & AGC-invariant
-    700 Hz CW Squelch TUI (5-bin spectral purity / narrow 1-bin / level modes, group-delay lookahead
-    preserving the first dit, interactive threshold and hang time sliders).
+    relay clicking), with FT-710 CP2105 USB auto-detection/hot-plug reconnect, streaming queue,
+    real-time `\key` + adjustable BK-DELAY, push events, `-v` verbose logging, and API docs
+    (ft710-ctl/API.md).
+  - `cw-tui`: unified CW station console combining ultra-low-latency PipeWire/PulseAudio
+    AGC-invariant 700 Hz CW Squelch (5-bin spectral purity / narrow 1-bin / level modes,
+    group-delay lookahead, interactive threshold/volume/hang sliders, clickable Floor, master Mute,
+    Wayland layer-shell top-right red dot overlay), Pico USB interface (paddle input with
+    `keyer-lib` debouncer + Ultimatic/Iambic/Straight, `GP4` PWM afterglow CW signal LED, `GP5`
+    TX charger control), low-latency PC sidetone (`cpal`), `Ctrl+B` beep-only practice mode, and
+    a collapsible live keyboard keyer (`Ctrl+K`).
 - F-keys send through `ft710-ctl` `server`; a busy marker is shown, and F-keys are
   ignored while sending.
 - Up/Down arrows in the callsign and exchange fields adjust the CW speed (WPM).

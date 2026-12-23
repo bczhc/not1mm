@@ -1,4 +1,4 @@
-//! Shared library for `ft710-ctl` (`server` daemon and `morse-keyer` TUI client).
+//! Shared library for `ft710-ctl` (`server` daemon and `cw-tui` console).
 
 pub mod audio;
 pub mod client;
@@ -8,4 +8,5 @@ pub mod overlay;
 pub mod paddle;
 pub mod protocol;
 pub mod rig;
+pub mod rx_audio;
 pub mod squelch;

@@ -9,6 +9,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::audio::SidetoneControl;
+use crate::paddle::PicoOutputControl;
 use crate::protocol::{format_wpm, ServerEvent};
 
 /// Commands sent from UI/caller to the background client thread.
@@ -88,12 +89,14 @@ impl ServerClient {
     ///
     /// When `sidetone` is provided, `!key` events drive the PC sidetone directly from the
     /// blocking TCP reader thread (sub-millisecond precision, bypassing TUI frame polling).
+    /// When `pico_output` is provided, `!tx` events drive the Pico charger pin (`GP5`) directly.
     pub fn spawn(
         addr: String,
         port: u16,
         initial_wpm: Option<f64>,
         initial_bk_delay_ms: Option<u64>,
         sidetone: Option<SidetoneControl>,
+        pico_output: Option<PicoOutputControl>,
     ) -> Self {
         let (req_tx, req_rx) = mpsc::channel();
         let (notice_tx, notice_rx) = mpsc::channel();
@@ -105,6 +108,7 @@ impl ServerClient {
                 initial_wpm,
                 initial_bk_delay_ms,
                 sidetone,
+                pico_output,
                 req_rx,
                 notice_tx,
             );
@@ -161,12 +165,14 @@ fn resolve_addr(addr: &str, port: u16) -> Result<SocketAddr, String> {
         .ok_or_else(|| format!("could not resolve {addr}:{port}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn connection_loop(
     addr: &str,
     port: u16,
     mut initial_wpm: Option<f64>,
     mut initial_bk_delay_ms: Option<u64>,
     sidetone: Option<SidetoneControl>,
+    pico_output: Option<PicoOutputControl>,
     req_rx: Receiver<ClientRequest>,
     notice_tx: Sender<ClientNotice>,
 ) {
@@ -220,8 +226,16 @@ fn connection_loop(
             let pending = Arc::clone(&pending);
             let notice_tx = notice_tx.clone();
             let sidetone = sidetone.clone();
+            let pico_output = pico_output.clone();
             thread::spawn(move || {
-                reader_loop(reader_stream, pending, sidetone, notice_tx, closed_tx);
+                reader_loop(
+                    reader_stream,
+                    pending,
+                    sidetone,
+                    pico_output,
+                    notice_tx,
+                    closed_tx,
+                );
             });
         }
 
@@ -341,6 +355,7 @@ fn reader_loop(
     stream: TcpStream,
     pending: Arc<Mutex<VecDeque<PendingReply>>>,
     sidetone: Option<SidetoneControl>,
+    pico_output: Option<PicoOutputControl>,
     notice_tx: Sender<ClientNotice>,
     closed_tx: Sender<String>,
 ) {
@@ -353,12 +368,18 @@ fn reader_loop(
                 if let Some(ref st) = sidetone {
                     st.set_server_key(false);
                 }
+                if let Some(ref po) = pico_output {
+                    po.set_charger(false);
+                }
                 let _ = closed_tx.send("server closed connection".into());
                 break;
             }
             Err(e) => {
                 if let Some(ref st) = sidetone {
                     st.set_server_key(false);
+                }
+                if let Some(ref po) = pico_output {
+                    po.set_charger(false);
                 }
                 let _ = closed_tx.send(e.to_string());
                 break;
@@ -380,6 +401,11 @@ fn reader_loop(
                             st.release_paddle_ownership();
                         }
                         _ => {}
+                    }
+                }
+                if let Some(ref po) = pico_output {
+                    if let ServerEvent::Tx(on) = ev {
+                        po.set_charger(on);
                     }
                 }
                 let _ = notice_tx.send(ClientNotice::Event(ev));

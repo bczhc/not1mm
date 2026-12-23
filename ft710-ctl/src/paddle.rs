@@ -9,16 +9,16 @@
 //! Passes raw pin state through the two-stage debouncer (`CancellationDebouncer` -> `Debouncer`)
 //! and into `keyer_lib::keyer::Keyer`, driving the PC sidetone and `server` `\key 1/0` in real time.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use keyer_lib::debouncer::{Action, CancellationDebouncer, Debouncer};
 use keyer_lib::keyer::{KeyEvent, Keyer, KeyerMode};
-use serialport::SerialPortType;
+use serialport::{SerialPort, SerialPortType};
 
 use crate::audio::SidetoneControl;
 use crate::client::ClientSender;
@@ -27,10 +27,114 @@ use crate::morse::decode_morse;
 pub const PICO_USB_VID: u16 = 0xc0de;
 pub const PICO_USB_PID: u16 = 0xcafe;
 
+// Upstream: Pico -> PC (raw paddle edges)
 const CODE_DIT_ON: u8 = 0x01;
 const CODE_DIT_OFF: u8 = 0x02;
 const CODE_DAH_ON: u8 = 0x03;
 const CODE_DAH_OFF: u8 = 0x04;
+
+// Downstream: PC -> Pico (hardware outputs; see interface/pico/PROTOCOL.md)
+pub const CMD_LED_OFF: u8 = 0x10;
+pub const CMD_LED_ON: u8 = 0x11;
+pub const CMD_CHARGER_OFF: u8 = 0x20;
+pub const CMD_CHARGER_ON: u8 = 0x21;
+
+/// Receiver half paired with [`PicoOutputControl`], consumed by [`PaddleWorker::spawn`].
+pub struct PicoOutputReceiver {
+    led_on: Arc<AtomicBool>,
+    charger_on: Arc<AtomicBool>,
+    out_rx: Receiver<Option<u8>>,
+}
+
+impl PicoOutputReceiver {
+    fn snapshot_bytes(&self) -> [u8; 2] {
+        [
+            if self.led_on.load(Ordering::Acquire) {
+                CMD_LED_ON
+            } else {
+                CMD_LED_OFF
+            },
+            if self.charger_on.load(Ordering::Acquire) {
+                CMD_CHARGER_ON
+            } else {
+                CMD_CHARGER_OFF
+            },
+        ]
+    }
+}
+
+/// Lock-free, cloneable handle for driving downstream Pico outputs:
+/// - `GP4` (`PWM_SLICE2` Ch A): CW signal LED (`0x10` off / `0x11` on)
+/// - `GP5`: XT60 charger control (`0x20` off on RX / `0x21` on during TX)
+///
+/// Safe to call directly from real-time audio callbacks and TCP reader threads.
+#[derive(Clone)]
+pub struct PicoOutputControl {
+    led_on: Arc<AtomicBool>,
+    charger_on: Arc<AtomicBool>,
+    out_tx: Sender<Option<u8>>,
+}
+
+impl PicoOutputControl {
+    /// Create a paired control handle and serial-writer receiver.
+    pub fn channel() -> (Self, PicoOutputReceiver) {
+        let (out_tx, out_rx) = mpsc::channel();
+        let led_on = Arc::new(AtomicBool::new(false));
+        let charger_on = Arc::new(AtomicBool::new(false));
+        let ctrl = Self {
+            led_on: Arc::clone(&led_on),
+            charger_on: Arc::clone(&charger_on),
+            out_tx,
+        };
+        let rx = PicoOutputReceiver {
+            led_on,
+            charger_on,
+            out_rx,
+        };
+        (ctrl, rx)
+    }
+
+    /// Update the Pico CW signal LED target (`GP4` PWM).
+    #[inline]
+    pub fn set_signal_led(&self, on: bool) {
+        if self.led_on.swap(on, Ordering::AcqRel) != on {
+            let _ = self
+                .out_tx
+                .send(Some(if on { CMD_LED_ON } else { CMD_LED_OFF }));
+        }
+    }
+
+    /// Update the Pico XT60 charger control pin (`GP5`: HIGH on TX, LOW on RX).
+    #[inline]
+    pub fn set_charger(&self, on: bool) {
+        if self.charger_on.swap(on, Ordering::AcqRel) != on {
+            let _ = self.out_tx.send(Some(if on {
+                CMD_CHARGER_ON
+            } else {
+                CMD_CHARGER_OFF
+            }));
+        }
+    }
+
+    /// Current cached LED state.
+    pub fn is_signal_led_on(&self) -> bool {
+        self.led_on.load(Ordering::Relaxed)
+    }
+
+    /// Current cached charger state.
+    pub fn is_charger_on(&self) -> bool {
+        self.charger_on.load(Ordering::Relaxed)
+    }
+
+    /// Force both outputs OFF and ask the writer thread to flush and exit.
+    pub fn shutdown(&self) {
+        self.led_on.store(false, Ordering::Release);
+        self.charger_on.store(false, Ordering::Release);
+        let _ = self.out_tx.send(Some(CMD_LED_OFF));
+        let _ = self.out_tx.send(Some(CMD_CHARGER_OFF));
+        let _ = self.out_tx.send(None);
+    }
+}
 
 const KEYER_TICK: Duration = Duration::from_micros(100);
 
@@ -135,14 +239,14 @@ enum PaddleCmd {
     Shutdown,
 }
 
-/// Handle to the background Pico paddle reader + `keyer-lib` engine.
+/// Handle to the background Pico paddle reader + `keyer-lib` engine + downstream output writer.
 pub struct PaddleWorker {
     cmd_tx: Sender<PaddleCmd>,
     notice_rx: Receiver<PaddleNotice>,
 }
 
 impl PaddleWorker {
-    /// Spawn the paddle reader + keyer threads.
+    /// Spawn the paddle reader, downstream serial writer, and keyer threads.
     /// `port_spec`: `None` for USB auto-detect (VID `0xc0de` / PID `0xcafe`), or `Some("/dev/ttyACM0")`.
     #[allow(clippy::too_many_arguments)]
     pub fn spawn(
@@ -153,27 +257,57 @@ impl PaddleWorker {
         tx_enabled: bool,
         sidetone: SidetoneControl,
         server_client: ClientSender,
+        output_rx: PicoOutputReceiver,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (notice_tx, notice_rx) = mpsc::channel();
+
+        let writer_port: Arc<Mutex<Option<Box<dyn SerialPort>>>> = Arc::new(Mutex::new(None));
 
         let raw_dit = Arc::new(AtomicBool::new(false));
         let raw_dah = Arc::new(AtomicBool::new(false));
         let swapped = Arc::new(AtomicBool::new(swap));
         let stop = Arc::new(AtomicBool::new(false));
 
-        // 1. Serial reader thread (handles hot-plug & reconnect cleanly)
+        let PicoOutputReceiver {
+            led_on,
+            charger_on,
+            out_rx,
+        } = output_rx;
+
+        // 1. Downstream serial writer thread (LED + Charger commands)
+        {
+            let writer_port = Arc::clone(&writer_port);
+            thread::spawn(move || {
+                serial_writer_loop(writer_port, out_rx);
+            });
+        }
+
+        // 2. Serial reader thread (handles hot-plug & reconnect cleanly)
         {
             let raw_dit = Arc::clone(&raw_dit);
             let raw_dah = Arc::clone(&raw_dah);
             let stop = Arc::clone(&stop);
             let notice_tx = notice_tx.clone();
+            let snapshot_rx = PicoOutputReceiver {
+                led_on,
+                charger_on,
+                out_rx: mpsc::channel().1,
+            };
             thread::spawn(move || {
-                serial_reader_loop(port_spec, raw_dit, raw_dah, stop, notice_tx);
+                serial_reader_loop(
+                    port_spec,
+                    raw_dit,
+                    raw_dah,
+                    stop,
+                    notice_tx,
+                    writer_port,
+                    snapshot_rx,
+                );
             });
         }
 
-        // 2. 100us real-time debounce + keyer-lib state machine thread
+        // 3. 100us real-time debounce + keyer-lib state machine thread
         thread::spawn(move || {
             keyer_loop(
                 wpm,
@@ -231,12 +365,51 @@ pub fn find_pico_port() -> Option<String> {
     None
 }
 
+fn serial_writer_loop(
+    writer_port: Arc<Mutex<Option<Box<dyn SerialPort>>>>,
+    out_rx: Receiver<Option<u8>>,
+) {
+    while let Ok(Some(byte)) = out_rx.recv() {
+        let mut batch = [0u8; 16];
+        batch[0] = byte;
+        let mut len = 1;
+        let mut exit_after = false;
+        while len < batch.len() {
+            match out_rx.try_recv() {
+                Ok(Some(b)) => {
+                    batch[len] = b;
+                    len += 1;
+                }
+                Ok(None) => {
+                    exit_after = true;
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+
+        if let Ok(mut guard) = writer_port.lock() {
+            if let Some(ref mut port) = *guard {
+                if port.write_all(&batch[..len]).is_ok() {
+                    let _ = port.flush();
+                }
+            }
+        }
+
+        if exit_after {
+            break;
+        }
+    }
+}
+
 fn serial_reader_loop(
     port_spec: Option<String>,
     raw_dit: Arc<AtomicBool>,
     raw_dah: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     notice_tx: Sender<PaddleNotice>,
+    writer_port: Arc<Mutex<Option<Box<dyn SerialPort>>>>,
+    output: PicoOutputReceiver,
 ) {
     let mut last_status_err = String::new();
 
@@ -275,6 +448,17 @@ fn serial_reader_loop(
 
         // Assert DTR so Embassy USB CDC-ACM `wait_connection()` sees the host as connected.
         let _ = port.write_data_terminal_ready(true);
+
+        // Attach cloned write handle & immediately sync current LED + charger state.
+        if let Ok(mut wp) = port.try_clone() {
+            let init = output.snapshot_bytes();
+            let _ = wp.write_all(&init);
+            let _ = wp.flush();
+            if let Ok(mut guard) = writer_port.lock() {
+                *guard = Some(wp);
+            }
+        }
+
         last_status_err.clear();
         let _ = notice_tx.send(PaddleNotice::Connected(path.clone()));
 
@@ -303,7 +487,10 @@ fn serial_reader_loop(
             }
         }
 
-        // Release both paddles on disconnect so keyer never gets stuck.
+        // Detach writer handle & release both paddles on disconnect so nothing gets stuck.
+        if let Ok(mut guard) = writer_port.lock() {
+            *guard = None;
+        }
         raw_dit.store(false, Ordering::Relaxed);
         raw_dah.store(false, Ordering::Relaxed);
         if !stop.load(Ordering::Relaxed) {
@@ -492,5 +679,38 @@ fn sleep_interruptible(stop: &AtomicBool, dur: Duration) {
     let deadline = Instant::now() + dur;
     while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pico_output_deduplicates_and_snapshots_cleanly() {
+        let (ctrl, rx) = PicoOutputControl::channel();
+        assert_eq!(rx.snapshot_bytes(), [CMD_LED_OFF, CMD_CHARGER_OFF]);
+
+        // Redundant false writes emit nothing.
+        ctrl.set_signal_led(false);
+        ctrl.set_charger(false);
+        assert!(rx.out_rx.try_recv().is_err());
+
+        // Transitions emit exact protocol bytes once.
+        ctrl.set_signal_led(true);
+        ctrl.set_signal_led(true);
+        ctrl.set_charger(true);
+        ctrl.set_charger(true);
+        assert_eq!(rx.snapshot_bytes(), [CMD_LED_ON, CMD_CHARGER_ON]);
+        assert_eq!(rx.out_rx.try_recv().ok(), Some(Some(CMD_LED_ON)));
+        assert_eq!(rx.out_rx.try_recv().ok(), Some(Some(CMD_CHARGER_ON)));
+        assert!(rx.out_rx.try_recv().is_err());
+
+        // Shutdown forces both off and queues sentinel None.
+        ctrl.shutdown();
+        assert_eq!(rx.snapshot_bytes(), [CMD_LED_OFF, CMD_CHARGER_OFF]);
+        assert_eq!(rx.out_rx.try_recv().ok(), Some(Some(CMD_LED_OFF)));
+        assert_eq!(rx.out_rx.try_recv().ok(), Some(Some(CMD_CHARGER_OFF)));
+        assert_eq!(rx.out_rx.try_recv().ok(), Some(None));
     }
 }

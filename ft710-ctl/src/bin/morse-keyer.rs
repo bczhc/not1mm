@@ -28,7 +28,7 @@ use ft710_ctl::audio::{Sidetone, SidetoneControl, DEFAULT_TONE_HZ, DEFAULT_VOLUM
 use ft710_ctl::client::{ClientNotice, ServerClient};
 use ft710_ctl::keyer::KeyerEngine;
 use ft710_ctl::morse::normalize_char;
-use ft710_ctl::paddle::{PaddleMode, PaddleNotice, PaddleWorker};
+use ft710_ctl::paddle::{PaddleMode, PaddleNotice, PaddleWorker, PicoOutputControl};
 use ft710_ctl::protocol::{
     format_wpm, ServerEvent, BK_DELAY_STEP_MS, DEFAULT_ADDR, DEFAULT_BK_DELAY_MS, DEFAULT_PORT,
     MAX_BK_DELAY_MS, MAX_WPM, MIN_BK_DELAY_MS, MIN_WPM,
@@ -1113,6 +1113,7 @@ fn main() -> io::Result<()> {
         default_hook(info);
     }));
 
+    let (pico_out, pico_out_rx) = PicoOutputControl::channel();
     let endpoint = format!("{}:{}", cli.addr, cli.port);
     let client = ServerClient::spawn(
         cli.addr.clone(),
@@ -1120,6 +1121,7 @@ fn main() -> io::Result<()> {
         cli.wpm,
         cli.bk_delay,
         Some(sidetone_ctrl.clone()),
+        Some(pico_out.clone()),
     );
     let initial_wpm = cli.wpm.unwrap_or(20.0);
     let local_keyer = LocalPracticeKeyer::spawn(initial_wpm, sidetone_ctrl.clone());
@@ -1135,6 +1137,7 @@ fn main() -> io::Result<()> {
             !cli.no_tx,
             sidetone_ctrl.clone(),
             client.sender(),
+            pico_out_rx,
         ))
     };
 
@@ -1163,6 +1166,7 @@ fn main() -> io::Result<()> {
         }
     }
 
+    pico_out.shutdown();
     if let Some(p) = paddle {
         p.shutdown();
     }

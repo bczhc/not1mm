@@ -13,12 +13,8 @@ name = "server"
 path = "src/bin/server.rs"
 
 [[bin]]
-name = "morse-keyer"
-path = "src/bin/morse-keyer.rs"
-
-[[bin]]
-name = "rig-audio"
-path = "src/bin/rig-audio.rs"
+name = "cw-tui"
+path = "src/bin/cw-tui.rs"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }

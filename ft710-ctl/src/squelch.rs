@@ -140,6 +140,8 @@ pub struct SquelchMeters {
     pub gate_gain: f32,
     /// True while squelch gate is open (either active signal or hang tail).
     pub gate_open: bool,
+    /// True when the signal currently meets the threshold (ignoring hang time).
+    pub threshold_hit: bool,
 }
 
 #[derive(Default)]
@@ -223,6 +225,7 @@ impl CwSquelch {
 
         let mut last_purity = 0.0f32;
         let mut last_peak_bin = CENTER_BIN;
+        let mut last_threshold_hit = false;
 
         for s in samples.iter_mut() {
             let x = *s;
@@ -288,6 +291,7 @@ impl CwSquelch {
                 if self.total_power_avg >= SILENCE_POWER_FLOOR {
                     self.warmup_samples -= 1;
                 }
+                last_threshold_hit = false;
                 *s = if params.bypass {
                     (x_delayed * params.output_gain).clamp(-1.0, 1.0)
                 } else {
@@ -298,6 +302,12 @@ impl CwSquelch {
 
             // 3. Gate decision with hysteresis + hang timer
             let level_db = power_to_dbfs(self.total_power_avg);
+            last_threshold_hit = match params.mode {
+                SquelchMode::Purity | SquelchMode::Narrow => {
+                    purity_pct >= params.purity_threshold_pct
+                }
+                SquelchMode::Level => level_db >= params.level_threshold_db,
+            };
             let trigger = match params.mode {
                 SquelchMode::Purity | SquelchMode::Narrow => {
                     let th = params.purity_threshold_pct;
@@ -358,6 +368,7 @@ impl CwSquelch {
             peak_freq_hz: center + BIN_OFFSETS_HZ[last_peak_bin],
             gate_gain: self.gate_gain,
             gate_open: self.gate_open,
+            threshold_hit: last_threshold_hit,
         }
     }
 }
@@ -483,7 +494,8 @@ mod tests {
         // Lookahead is ~12.7 ms (~4.8 blocks), so opening <= block 6 preserves the dit!
         assert!(opened <= 6, "opened too slowly at block {opened}");
 
-        // 3. Stop tone -> stays open during 200 ms hang, then closes smoothly.
+        // 3. Stop tone -> threshold_hit drops promptly (no hang), while gate stays open during 200 ms hang.
+        let mut hit_dropped_during_hang = false;
         let mut closed_blk = None;
         for blk in 0..150 {
             fill_bandlimited_cw_noise(
@@ -496,11 +508,18 @@ mod tests {
                 1.5,
             );
             let m = sq.process(&mut buf, &params);
+            if m.gate_open && !m.threshold_hit {
+                hit_dropped_during_hang = true;
+            }
             if !m.gate_open && m.gate_gain < 0.01 {
                 closed_blk = Some(blk);
                 break;
             }
         }
+        assert!(
+            hit_dropped_during_hang,
+            "threshold_hit should clear before hang expires"
+        );
         let closed = closed_blk.expect("gate should close after hang");
         assert!(closed >= 70, "gate closed before hang expired (block {closed})");
     }

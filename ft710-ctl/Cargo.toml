@@ -26,6 +26,9 @@ cpal = "0.15"
 crossterm = "0.28"
 ctrlc = "3"
 keyer-lib = { git = "ssh://git@github.com/bczhc/cw-keyer.git", rev = "3108ad995286f9c9764daf8723a363fdc6e47499" }
+libc = "0.2"
 libpulse-binding = "2"
 ratatui = "0.29"
 serialport = { version = "4", features = ["usbportinfo-interface"] }
+wayland-client = "0.31"
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }

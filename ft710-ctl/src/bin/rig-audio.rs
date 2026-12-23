@@ -36,6 +36,10 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::{Frame, Terminal};
 
+use ft710_ctl::overlay::{
+    OverlayDot, DEFAULT_DOT_MARGIN_PX, DEFAULT_DOT_SIZE_PX, MAX_DOT_MARGIN_PX, MAX_DOT_SIZE_PX,
+    MIN_DOT_MARGIN_PX, MIN_DOT_SIZE_PX,
+};
 use ft710_ctl::squelch::{
     CwSquelch, SquelchMode, SquelchParams, DEFAULT_CW_PITCH_HZ, DEFAULT_HANG_MS,
     DEFAULT_LEVEL_THRESHOLD_DB, DEFAULT_PURITY_THRESHOLD_PCT, MAX_CW_PITCH_HZ, MAX_HANG_MS,
@@ -77,7 +81,7 @@ struct Cli {
     mode: String,
 
     /// Initial threshold (Purity/Narrow: 5..95 %, Level: -60..0 dBFS)
-    #[arg(short, long)]
+    #[arg(short, long, allow_hyphen_values = true)]
     threshold: Option<f32>,
 
     /// Squelch hang / hold time in ms
@@ -87,6 +91,18 @@ struct Cli {
     /// Start with squelch bypassed (pure pass-through)
     #[arg(long)]
     bypass: bool,
+
+    /// Start with the Wayland top-right red dot overlay disabled (toggle anytime with 'o')
+    #[arg(long)]
+    no_overlay: bool,
+
+    /// Wayland overlay red dot diameter in logical pixels
+    #[arg(long, default_value_t = DEFAULT_DOT_SIZE_PX)]
+    dot_size: u32,
+
+    /// Wayland overlay red dot margin from top-right screen edge in logical pixels
+    #[arg(long, default_value_t = DEFAULT_DOT_MARGIN_PX)]
+    dot_margin: i32,
 
     /// Output linear gain multiplier
     #[arg(short, long, default_value_t = 1.0)]
@@ -111,6 +127,7 @@ struct SharedAudio {
     hang_ms: AtomicU32,
     bypass: AtomicBool,
     soft_dim: AtomicBool,
+    overlay_enabled: AtomicBool,
     gain_x100: AtomicU32,
     running: AtomicBool,
 
@@ -120,14 +137,18 @@ struct SharedAudio {
     peak_freq_hz: AtomicU32,
     gate_gain_x1000: AtomicU32,
     gate_open: AtomicBool,
+    threshold_hit: AtomicBool,
     lookahead_x10_ms: AtomicU32,
     in_lat_us: AtomicU32,
     out_lat_us: AtomicU32,
     dropped_frames: AtomicU64,
+
+    // Wayland top-right overlay indicator (None if Wayland / layer-shell unavailable)
+    overlay: Option<OverlayDot>,
 }
 
 impl SharedAudio {
-    fn from_cli(cli: &Cli, mode: SquelchMode) -> Self {
+    fn from_cli(cli: &Cli, mode: SquelchMode, overlay: Option<OverlayDot>) -> Self {
         let purity_th = match (mode, cli.threshold) {
             (SquelchMode::Purity | SquelchMode::Narrow, Some(t)) => {
                 t.clamp(MIN_PURITY_THRESHOLD_PCT, MAX_PURITY_THRESHOLD_PCT)
@@ -151,6 +172,7 @@ impl SharedAudio {
             hang_ms: AtomicU32::new(cli.hang.clamp(MIN_HANG_MS, MAX_HANG_MS)),
             bypass: AtomicBool::new(cli.bypass),
             soft_dim: AtomicBool::new(false),
+            overlay_enabled: AtomicBool::new(!cli.no_overlay),
             gain_x100: AtomicU32::new((cli.gain.clamp(0.0, 4.0) * 100.0).round() as u32),
             running: AtomicBool::new(true),
 
@@ -159,10 +181,23 @@ impl SharedAudio {
             peak_freq_hz: AtomicU32::new(cli.pitch.round() as u32),
             gate_gain_x1000: AtomicU32::new(0),
             gate_open: AtomicBool::new(false),
+            threshold_hit: AtomicBool::new(false),
             lookahead_x10_ms: AtomicU32::new(0),
             in_lat_us: AtomicU32::new(0),
             out_lat_us: AtomicU32::new(0),
             dropped_frames: AtomicU64::new(0),
+
+            overlay,
+        }
+    }
+
+    #[inline]
+    fn sync_overlay(&self) {
+        if let Some(ref ov) = self.overlay {
+            let show = self.overlay_enabled.load(Ordering::Relaxed)
+                && !self.bypass.load(Ordering::Relaxed)
+                && self.threshold_hit.load(Ordering::Relaxed);
+            ov.set_visible(show);
         }
     }
 
@@ -397,6 +432,15 @@ fn run_audio_inner(
                                 Ordering::Relaxed,
                             );
                             shared.gate_open.store(meters.gate_open, Ordering::Relaxed);
+                            shared
+                                .threshold_hit
+                                .store(meters.threshold_hit, Ordering::Relaxed);
+                            if let Some(ref ov) = shared.overlay {
+                                let show = shared.overlay_enabled.load(Ordering::Relaxed)
+                                    && !params.bypass
+                                    && meters.threshold_hit;
+                                ov.set_visible(show);
+                            }
 
                             out_bytes.clear();
                             for &s in samples.iter() {
@@ -660,9 +704,14 @@ impl TuiApp {
             }
             KeyCode::Char(' ') => {
                 shared.bypass.fetch_xor(true, Ordering::Relaxed);
+                shared.sync_overlay();
             }
             KeyCode::Char('m') => {
                 shared.soft_dim.fetch_xor(true, Ordering::Relaxed);
+            }
+            KeyCode::Char('o') => {
+                shared.overlay_enabled.fetch_xor(true, Ordering::Relaxed);
+                shared.sync_overlay();
             }
             _ => {}
         }
@@ -722,6 +771,9 @@ fn draw(f: &mut Frame, app: &mut TuiApp, shared: &SharedAudio) {
     let peak_hz = shared.peak_freq_hz.load(Ordering::Relaxed);
     let gate_gain = shared.gate_gain_x1000.load(Ordering::Relaxed) as f32 / 1000.0;
     let gate_open = shared.gate_open.load(Ordering::Relaxed);
+    let threshold_hit = shared.threshold_hit.load(Ordering::Relaxed);
+    let overlay_available = shared.overlay.is_some();
+    let overlay_enabled = shared.overlay_enabled.load(Ordering::Relaxed);
     let lookahead_ms = shared.lookahead_x10_ms.load(Ordering::Relaxed) as f32 / 10.0;
     let in_lat_ms = shared.in_lat_us.load(Ordering::Relaxed) as f32 / 1000.0;
     let out_lat_ms = shared.out_lat_us.load(Ordering::Relaxed) as f32 / 1000.0;
@@ -766,7 +818,7 @@ fn draw(f: &mut Frame, app: &mut TuiApp, shared: &SharedAudio) {
     };
 
     let mode_span = Span::styled(
-        format!(" Mode: {} (Tab) ", params.mode.label()),
+        format!(" Mode: {} ", params.mode.label()),
         Style::default()
             .fg(Color::Cyan)
             .add_modifier(Modifier::BOLD),
@@ -776,7 +828,7 @@ fn draw(f: &mut Frame, app: &mut TuiApp, shared: &SharedAudio) {
         Style::default().fg(Color::Magenta),
     );
     let hang_span = Span::styled(
-        format!(" Hang: {}ms (S-↑/↓) ", params.hang_ms),
+        format!(" Hang: {}ms ", params.hang_ms),
         Style::default()
             .fg(Color::Blue)
             .add_modifier(Modifier::BOLD),
@@ -793,6 +845,28 @@ fn draw(f: &mut Frame, app: &mut TuiApp, shared: &SharedAudio) {
         format!(" Gain: {:.1}x ", params.output_gain),
         Style::default().fg(Color::White),
     );
+    let dot_span = if !overlay_available {
+        Span::styled(" ○ DOT:N/A ", Style::default().fg(Color::DarkGray))
+    } else if !overlay_enabled {
+        Span::styled(" ○ DOT:OFF ", Style::default().fg(Color::DarkGray))
+    } else if params.bypass {
+        Span::styled(" ○ DOT:BYP ", Style::default().fg(Color::DarkGray))
+    } else if threshold_hit {
+        Span::styled(
+            " ● DOT:ON  ",
+            Style::default()
+                .fg(Color::White)
+                .bg(Color::Red)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Span::styled(
+            " ○ DOT:ON  ",
+            Style::default()
+                .fg(Color::Green)
+                .add_modifier(Modifier::BOLD),
+        )
+    };
 
     let lat_span = Span::styled(
         format!(
@@ -808,6 +882,8 @@ fn draw(f: &mut Frame, app: &mut TuiApp, shared: &SharedAudio) {
     let header = Paragraph::new(vec![
         Line::from(vec![
             state_span,
+            sep.clone(),
+            dot_span,
             sep.clone(),
             mode_span,
             sep.clone(),
@@ -1037,7 +1113,7 @@ fn draw(f: &mut Frame, app: &mut TuiApp, shared: &SharedAudio) {
             Style::default().fg(Color::Gray),
         )),
         Line::from(Span::styled(
-            " Shift+←/→: Pitch (±10 Hz) │ Tab: Purity/Narrow/Level │ Space: Bypass │ m: Dim/Mute │ +/-: Gain │ q: Quit",
+            " Shift+←/→: Pitch (±10 Hz) │ Tab: Purity/Narrow/Level │ Space: Bypass │ o: Dot │ m: Dim/Mute │ +/-: Gain │ q: Quit",
             Style::default().fg(Color::DarkGray),
         )),
     ])
@@ -1123,6 +1199,20 @@ fn main() {
         eprintln!("--frames {} out of range (16..=4096)", cli.frames);
         std::process::exit(1);
     }
+    if cli.dot_size < MIN_DOT_SIZE_PX || cli.dot_size > MAX_DOT_SIZE_PX {
+        eprintln!(
+            "--dot-size {} out of range ({MIN_DOT_SIZE_PX}..={MAX_DOT_SIZE_PX})",
+            cli.dot_size
+        );
+        std::process::exit(1);
+    }
+    if cli.dot_margin < MIN_DOT_MARGIN_PX || cli.dot_margin > MAX_DOT_MARGIN_PX {
+        eprintln!(
+            "--dot-margin {} out of range ({MIN_DOT_MARGIN_PX}..={MAX_DOT_MARGIN_PX})",
+            cli.dot_margin
+        );
+        std::process::exit(1);
+    }
 
     let mode = match cli.mode.to_ascii_lowercase().as_str() {
         "purity" => SquelchMode::Purity,
@@ -1134,7 +1224,17 @@ fn main() {
         }
     };
 
-    let shared = Arc::new(SharedAudio::from_cli(&cli, mode));
+    let overlay = match OverlayDot::spawn(cli.dot_size, cli.dot_margin) {
+        Ok(ov) => Some(ov),
+        Err(e) => {
+            if cli.headless || cli.verbose {
+                eprintln!("rig-audio: Wayland overlay disabled ({e})");
+            }
+            None
+        }
+    };
+
+    let shared = Arc::new(SharedAudio::from_cli(&cli, mode, overlay));
     let (ready_tx, ready_rx) = mpsc::channel();
 
     let audio_handle = {
@@ -1167,5 +1267,9 @@ fn main() {
     }
 
     shared.running.store(false, Ordering::SeqCst);
+    if let Some(ref ov) = shared.overlay {
+        ov.set_visible(false);
+    }
     let _ = audio_handle.join();
+    drop(shared);
 }

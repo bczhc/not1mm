@@ -9,7 +9,7 @@ Pure-Rust CW keyer & Yaesu FT-710 CAT control toolkit.
   - **Live keyboard keying** (characters transmit immediately and drain from the input buffer as each finishes),
   - **Pico paddle interface** (`cw-keyer/interface/pico`, auto-detected via USB `c0de:cafe`, using `keyer-lib`'s two-stage debouncer and Ultimatic / Iambic-B / Iambic-A / Straight keyer),
   - **Low-latency PC sidetone** (`cpal` click-free sine wave for both paddle and keyboard keying).
-- **`rig-audio`**: Standalone ultra-low-latency PipeWire/PulseAudio pass-through & 700 Hz CW Squelch TUI for FT-710 receiver audio (no dependency on `server`). Features an AGC-invariant 5-bin spectral purity detector (`Purity ±60Hz` / `Narrow 1-bin` / `Level dBFS`) with group-delay lookahead (~12.7 ms, zero clipped first dit), interactive threshold slider (keyboard + mouse), smooth click-free audio gate, and live bypass.
+- **`rig-audio`**: Standalone ultra-low-latency PipeWire/PulseAudio pass-through & 700 Hz CW Squelch TUI for FT-710 receiver audio (no dependency on `server`). Features an AGC-invariant 5-bin spectral purity detector (`Purity ±60Hz` / `Narrow 1-bin` / `Level dBFS`) with group-delay lookahead (~12.7 ms, zero clipped first dit), interactive threshold & hang sliders (keyboard + mouse), smooth click-free audio gate, live bypass, and a native Wayland `zwlr_layer_shell_v1` top-right red dot overlay indicator (no-hang, click-through, auto-hidden in bypass).
 
 ## Quick Start
 
@@ -42,7 +42,8 @@ cargo build --release
 | Mouse click / drag / scroll on bars | Set threshold or hang time slider directly |
 | `Shift+←` / `Shift+→` | Adjust CW pitch (`±10` Hz, default `700` Hz) |
 | `Tab` | Switch mode (`Purity ±60Hz` / `Narrow 1-bin` / `Level dBFS`) |
-| `Space` | Toggle bypass (raw pass-through A/B compare) |
+| `Space` | Toggle bypass (raw pass-through A/B compare; hides red dot overlay) |
+| `o` | Toggle Wayland top-right red dot overlay (`--no-overlay`, `--dot-size`, `--dot-margin`) |
 | `m` | Toggle closed floor (`-∞ dB` full mute / `-20 dB` soft dim) |
 | `+` / `-` | Adjust output gain |
 | `q` / `Esc` / `Ctrl+C` | Quit |

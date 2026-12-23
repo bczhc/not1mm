@@ -10,27 +10,36 @@ use cpal::{BufferSize, SampleFormat, Stream, StreamConfig, SupportedStreamConfig
 pub const DEFAULT_TONE_HZ: u32 = 700;
 pub const DEFAULT_VOLUME: f32 = 0.4;
 const RAMP_MS: f32 = 2.5;
+const VOL_SMOOTH_MS: f32 = 10.0;
 
 /// Lock-free handle shared between the audio callback, paddle thread, TCP reader, and TUI.
 #[derive(Clone)]
 pub struct SidetoneControl {
     paddle_key: Arc<AtomicBool>,
+    local_key: Arc<AtomicBool>,
     server_key: Arc<AtomicBool>,
+    /// When false (practice / beep-only mode), ignore `server_key` and sound only local keys.
+    tx_enabled: Arc<AtomicBool>,
     /// True while the local paddle owns TX (`\key 1/0`); suppresses echoed `!key` from `server`
     /// so TCP round-trip delay cannot stretch/weight paddle elements.
     paddle_owns: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
     freq_hz: Arc<AtomicU32>,
+    /// Sidetone volume in percent (`0..=100`).
+    volume_pct: Arc<AtomicU32>,
 }
 
 impl SidetoneControl {
     pub fn new(freq_hz: u32, muted: bool) -> Self {
         Self {
             paddle_key: Arc::new(AtomicBool::new(false)),
+            local_key: Arc::new(AtomicBool::new(false)),
             server_key: Arc::new(AtomicBool::new(false)),
+            tx_enabled: Arc::new(AtomicBool::new(true)),
             paddle_owns: Arc::new(AtomicBool::new(false)),
             muted: Arc::new(AtomicBool::new(muted)),
             freq_hz: Arc::new(AtomicU32::new(freq_hz.clamp(200, 2000))),
+            volume_pct: Arc::new(AtomicU32::new((DEFAULT_VOLUME * 100.0).round() as u32)),
         }
     }
 
@@ -39,6 +48,14 @@ impl SidetoneControl {
             self.paddle_owns.store(true, Ordering::Relaxed);
         }
         self.paddle_key.store(down, Ordering::Relaxed);
+    }
+
+    pub fn set_local_key(&self, down: bool) {
+        self.local_key.store(down, Ordering::Relaxed);
+    }
+
+    pub fn set_tx_enabled(&self, enabled: bool) {
+        self.tx_enabled.store(enabled, Ordering::Relaxed);
     }
 
     pub fn release_paddle_ownership(&self) {
@@ -50,7 +67,9 @@ impl SidetoneControl {
     }
 
     pub fn is_key_down(&self) -> bool {
-        if self.paddle_owns.load(Ordering::Relaxed) {
+        if !self.tx_enabled.load(Ordering::Relaxed) {
+            self.paddle_key.load(Ordering::Relaxed) || self.local_key.load(Ordering::Relaxed)
+        } else if self.paddle_owns.load(Ordering::Relaxed) {
             self.paddle_key.load(Ordering::Relaxed)
         } else {
             self.paddle_key.load(Ordering::Relaxed) || self.server_key.load(Ordering::Relaxed)
@@ -68,6 +87,26 @@ impl SidetoneControl {
 
     pub fn freq_hz(&self) -> u32 {
         self.freq_hz.load(Ordering::Relaxed)
+    }
+
+    pub fn volume_pct(&self) -> u32 {
+        self.volume_pct.load(Ordering::Relaxed)
+    }
+
+    pub fn set_volume(&self, volume: f32) {
+        let pct = (volume.clamp(0.0, 1.0) * 100.0).round() as u32;
+        self.volume_pct.store(pct, Ordering::Relaxed);
+    }
+
+    pub fn adjust_volume_pct(&self, delta: i32) -> u32 {
+        let cur = self.volume_pct.load(Ordering::Relaxed) as i32;
+        let next = (cur + delta).clamp(0, 100) as u32;
+        self.volume_pct.store(next, Ordering::Relaxed);
+        next
+    }
+
+    fn volume(&self) -> f32 {
+        self.volume_pct.load(Ordering::Relaxed) as f32 / 100.0
     }
 
     fn should_sound(&self) -> bool {
@@ -93,13 +132,13 @@ impl Sidetone {
 
         let sample_format = supported.sample_format();
         let config = pick_low_latency_config(&supported);
-        let volume = volume.clamp(0.0, 1.0);
+        control.set_volume(volume);
 
-        let stream = build_stream(&device, &config, sample_format, control.clone(), volume)
+        let stream = build_stream(&device, &config, sample_format, control.clone())
             .or_else(|_| {
                 // Fall back to default buffer size if the driver rejects a fixed 128-frame buffer.
                 let fallback: StreamConfig = supported.into();
-                build_stream(&device, &fallback, sample_format, control, volume)
+                build_stream(&device, &fallback, sample_format, control)
             })?;
 
         stream
@@ -119,28 +158,35 @@ fn pick_low_latency_config(supported: &SupportedStreamConfig) -> StreamConfig {
 struct ToneState {
     phase: f32,
     env: f32,
+    vol: f32,
+    vol_alpha: f32,
     sample_rate: f32,
     ramp_step: f32,
-    volume: f32,
     control: SidetoneControl,
 }
 
 impl ToneState {
-    fn new(sample_rate: u32, volume: f32, control: SidetoneControl) -> Self {
+    fn new(sample_rate: u32, control: SidetoneControl) -> Self {
         let sr = sample_rate.max(8000) as f32;
         let ramp_samples = (sr * (RAMP_MS / 1000.0)).max(1.0);
+        let vol_alpha = 1.0 - (-1.0 / (sr * (VOL_SMOOTH_MS / 1000.0))).exp();
+        let init_vol = control.volume();
         Self {
             phase: 0.0,
             env: 0.0,
+            vol: init_vol,
+            vol_alpha,
             sample_rate: sr,
             ramp_step: 1.0 / ramp_samples,
-            volume,
             control,
         }
     }
 
     #[inline(always)]
     fn next_sample(&mut self) -> f32 {
+        let target_vol = self.control.volume();
+        self.vol += self.vol_alpha * (target_vol - self.vol);
+
         let target = if self.control.should_sound() {
             1.0
         } else {
@@ -158,7 +204,7 @@ impl ToneState {
         }
 
         let freq = self.control.freq_hz() as f32;
-        let sample = self.phase.sin() * self.env * self.volume;
+        let sample = self.phase.sin() * self.env * self.vol;
         self.phase += TAU * freq / self.sample_rate;
         if self.phase >= TAU {
             self.phase -= TAU;
@@ -172,10 +218,9 @@ fn build_stream(
     config: &StreamConfig,
     format: SampleFormat,
     control: SidetoneControl,
-    volume: f32,
 ) -> Result<Stream, String> {
     let channels = config.channels as usize;
-    let mut state = ToneState::new(config.sample_rate.0, volume, control);
+    let mut state = ToneState::new(config.sample_rate.0, control);
     let err_fn = |_err| {};
 
     let res = match format {
@@ -253,5 +298,16 @@ mod tests {
         ctrl.release_paddle_ownership();
         ctrl.set_server_key(true);
         assert!(ctrl.is_key_down());
+
+        // In practice (tx_enabled = false) mode, server_key is ignored while local/paddle work.
+        ctrl.set_tx_enabled(false);
+        assert!(!ctrl.is_key_down());
+        ctrl.set_local_key(true);
+        assert!(ctrl.is_key_down());
+        ctrl.set_local_key(false);
+        assert!(!ctrl.is_key_down());
+        assert_eq!(ctrl.adjust_volume_pct(15), 55);
+        assert_eq!(ctrl.adjust_volume_pct(-200), 0);
+        assert_eq!(ctrl.adjust_volume_pct(200), 100);
     }
 }

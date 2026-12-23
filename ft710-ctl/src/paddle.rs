@@ -130,6 +130,7 @@ pub enum PaddleNotice {
 enum PaddleCmd {
     UpdateConfig { wpm: f64, mode: PaddleMode },
     SetSwap(bool),
+    SetTxEnabled(bool),
     Abort,
     Shutdown,
 }
@@ -143,11 +144,13 @@ pub struct PaddleWorker {
 impl PaddleWorker {
     /// Spawn the paddle reader + keyer threads.
     /// `port_spec`: `None` for USB auto-detect (VID `0xc0de` / PID `0xcafe`), or `Some("/dev/ttyACM0")`.
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         port_spec: Option<String>,
         wpm: f64,
         mode: PaddleMode,
         swap: bool,
+        tx_enabled: bool,
         sidetone: SidetoneControl,
         server_client: ClientSender,
     ) -> Self {
@@ -175,6 +178,7 @@ impl PaddleWorker {
             keyer_loop(
                 wpm,
                 mode,
+                tx_enabled,
                 raw_dit,
                 raw_dah,
                 swapped,
@@ -195,6 +199,10 @@ impl PaddleWorker {
 
     pub fn set_swap(&self, swap: bool) {
         let _ = self.cmd_tx.send(PaddleCmd::SetSwap(swap));
+    }
+
+    pub fn set_tx_enabled(&self, enabled: bool) {
+        let _ = self.cmd_tx.send(PaddleCmd::SetTxEnabled(enabled));
     }
 
     pub fn abort(&self) {
@@ -308,6 +316,7 @@ fn serial_reader_loop(
 fn keyer_loop(
     mut wpm: f64,
     mut mode: PaddleMode,
+    mut tx_enabled: bool,
     raw_dit: Arc<AtomicBool>,
     raw_dah: Arc<AtomicBool>,
     swapped: Arc<AtomicBool>,
@@ -326,6 +335,7 @@ fn keyer_loop(
     let mut pending_config: Option<(f64, PaddleMode)> = None;
     let mut current_code = String::new();
     let mut key_is_down = false;
+    let mut server_key_sent = false;
     let mut last_key_off_us: Option<u64> = None;
 
     loop {
@@ -342,6 +352,13 @@ fn keyer_loop(
                 PaddleCmd::SetSwap(s) => {
                     swapped.store(s, Ordering::Relaxed);
                 }
+                PaddleCmd::SetTxEnabled(enabled) => {
+                    tx_enabled = enabled;
+                    if !tx_enabled && server_key_sent {
+                        server_key_sent = false;
+                        server_client.manual_key(false);
+                    }
+                }
                 PaddleCmd::Abort => {
                     keyer = Keyer::new(wpm, mode.to_keyer_mode());
                     dit_debounced = false;
@@ -354,11 +371,16 @@ fn keyer_loop(
                         sidetone.set_paddle_key(false);
                         let _ = notice_tx.send(PaddleNotice::Key(false));
                     }
+                    if server_key_sent {
+                        server_key_sent = false;
+                    }
                 }
                 PaddleCmd::Shutdown => {
                     stop.store(true, Ordering::Relaxed);
                     if key_is_down {
                         sidetone.set_paddle_key(false);
+                    }
+                    if server_key_sent {
                         server_client.manual_key(false);
                     }
                     return;
@@ -424,14 +446,20 @@ fn keyer_loop(
                 KeyEvent::KeyOn => {
                     key_is_down = true;
                     sidetone.set_paddle_key(true);
-                    server_client.manual_key(true);
+                    if tx_enabled {
+                        server_key_sent = true;
+                        server_client.manual_key(true);
+                    }
                     let _ = notice_tx.send(PaddleNotice::Key(true));
                 }
                 KeyEvent::KeyOff => {
                     key_is_down = false;
                     last_key_off_us = Some(now);
                     sidetone.set_paddle_key(false);
-                    server_client.manual_key(false);
+                    if server_key_sent {
+                        server_key_sent = false;
+                        server_client.manual_key(false);
+                    }
                     let _ = notice_tx.send(PaddleNotice::Key(false));
                 }
                 KeyEvent::Dit => {

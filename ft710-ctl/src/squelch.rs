@@ -163,6 +163,8 @@ pub struct CwSquelch {
     release_step: f32,
 
     bins: [QuadBin; 5],
+    total_p1: f32,
+    total_p2: f32,
     total_power_avg: f32,
 
     // Lookahead circular buffer matching the 2-pole LPF group delay (~12.7 ms)
@@ -195,6 +197,8 @@ impl CwSquelch {
             attack_step,
             release_step,
             bins: std::array::from_fn(|_| QuadBin::default()),
+            total_p1: 0.0,
+            total_p2: 0.0,
             total_power_avg: 0.0,
             delay_buf: vec![0.0; delay_len],
             delay_pos: 0,
@@ -238,8 +242,13 @@ impl CwSquelch {
                 self.delay_pos = 0;
             }
 
-            // 1. Update group-delay-aligned total power
-            self.total_power_avg += self.avg_alpha * (x_delayed * x_delayed - self.total_power_avg);
+            // 1. Update total power through a matched 2-pole LPF (same group delay and causal
+            //    step response as the quadrature bins, so abrupt silence->noise / TX->RX steps
+            //    cannot cause `bin_power / total_power` to overshoot while `x_delayed` is still 0).
+            let p_raw = x * x;
+            self.total_p1 += self.lpf_alpha * (p_raw - self.total_p1);
+            self.total_p2 += self.lpf_alpha * (self.total_p1 - self.total_p2);
+            self.total_power_avg += self.avg_alpha * (self.total_p2 - self.total_power_avg);
 
             // 2. Update 5 quadrature bins around `center`
             let mut max_bin_power = 0.0f32;
@@ -522,6 +531,99 @@ mod tests {
         );
         let closed = closed_blk.expect("gate should close after hang");
         assert!(closed >= 70, "gate closed before hang expired (block {closed})");
+    }
+
+    #[test]
+    fn tx_to_rx_silence_to_noise_transition_does_not_false_open() {
+        let sr = 48_000;
+        let mut sq = CwSquelch::new(sr);
+        let params = SquelchParams {
+            mode: SquelchMode::Purity,
+            pitch_hz: 700.0,
+            purity_threshold_pct: 45.0,
+            hang_ms: 400,
+            ..Default::default()
+        };
+
+        let mut seed = 98765u64;
+        let mut n_phase = 0.0f32;
+        let mut i_lp = 0.0f32;
+        let mut q_lp = 0.0f32;
+        let mut buf = [0.0f32; 128];
+
+        // 1. Warm up with normal RX noise
+        for _ in 0..200 {
+            fill_bandlimited_cw_noise(
+                &mut buf,
+                &mut seed,
+                sr as f32,
+                &mut n_phase,
+                &mut i_lp,
+                &mut q_lp,
+                1.5,
+            );
+            sq.process(&mut buf, &params);
+        }
+
+        // 2. Simulate TX period (600 ms of RX mute / near-silence during BK-DELAY)
+        for _ in 0..230 {
+            buf.fill(0.0);
+            sq.process(&mut buf, &params);
+        }
+
+        // 3. Simulate PTT release (TX -> RX): RX band noise abruptly returns!
+        for blk in 0..100 {
+            fill_bandlimited_cw_noise(
+                &mut buf,
+                &mut seed,
+                sr as f32,
+                &mut n_phase,
+                &mut i_lp,
+                &mut q_lp,
+                1.5,
+            );
+            let m = sq.process(&mut buf, &params);
+            assert!(
+                !m.gate_open && !m.threshold_hit,
+                "false open on TX->RX silence-to-noise at blk {blk} (purity={:.1}%, gate_open={}, hit={})",
+                m.purity_pct,
+                m.gate_open,
+                m.threshold_hit
+            );
+        }
+
+        // 4. Also test quiet -45 dBFS floor -> abrupt -13 dBFS noise jump
+        for _ in 0..230 {
+            fill_bandlimited_cw_noise(
+                &mut buf,
+                &mut seed,
+                sr as f32,
+                &mut n_phase,
+                &mut i_lp,
+                &mut q_lp,
+                0.04,
+            );
+            sq.process(&mut buf, &params);
+        }
+        for blk in 0..100 {
+            fill_bandlimited_cw_noise(
+                &mut buf,
+                &mut seed,
+                sr as f32,
+                &mut n_phase,
+                &mut i_lp,
+                &mut q_lp,
+                1.5,
+            );
+            let m = sq.process(&mut buf, &params);
+            assert!(
+                !m.gate_open && !m.threshold_hit,
+                "false open on TX->RX low-to-high noise step at blk {blk} (purity={:.1}%, gate_open={}, hit={})",
+                m.purity_pct,
+                m.gate_open,
+                m.threshold_hit
+            );
+        }
     }
 
     #[test]

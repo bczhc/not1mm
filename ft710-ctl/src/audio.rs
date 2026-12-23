@@ -11,11 +11,14 @@ pub const DEFAULT_TONE_HZ: u32 = 700;
 pub const DEFAULT_VOLUME: f32 = 0.4;
 const RAMP_MS: f32 = 2.5;
 
-/// Lock-free handle shared between the audio callback, paddle thread, and TUI.
+/// Lock-free handle shared between the audio callback, paddle thread, TCP reader, and TUI.
 #[derive(Clone)]
 pub struct SidetoneControl {
     paddle_key: Arc<AtomicBool>,
     server_key: Arc<AtomicBool>,
+    /// True while the local paddle owns TX (`\key 1/0`); suppresses echoed `!key` from `server`
+    /// so TCP round-trip delay cannot stretch/weight paddle elements.
+    paddle_owns: Arc<AtomicBool>,
     muted: Arc<AtomicBool>,
     freq_hz: Arc<AtomicU32>,
 }
@@ -25,13 +28,21 @@ impl SidetoneControl {
         Self {
             paddle_key: Arc::new(AtomicBool::new(false)),
             server_key: Arc::new(AtomicBool::new(false)),
+            paddle_owns: Arc::new(AtomicBool::new(false)),
             muted: Arc::new(AtomicBool::new(muted)),
             freq_hz: Arc::new(AtomicU32::new(freq_hz.clamp(200, 2000))),
         }
     }
 
     pub fn set_paddle_key(&self, down: bool) {
+        if down {
+            self.paddle_owns.store(true, Ordering::Relaxed);
+        }
         self.paddle_key.store(down, Ordering::Relaxed);
+    }
+
+    pub fn release_paddle_ownership(&self) {
+        self.paddle_owns.store(false, Ordering::Relaxed);
     }
 
     pub fn set_server_key(&self, down: bool) {
@@ -39,7 +50,11 @@ impl SidetoneControl {
     }
 
     pub fn is_key_down(&self) -> bool {
-        self.paddle_key.load(Ordering::Relaxed) || self.server_key.load(Ordering::Relaxed)
+        if self.paddle_owns.load(Ordering::Relaxed) {
+            self.paddle_key.load(Ordering::Relaxed)
+        } else {
+            self.paddle_key.load(Ordering::Relaxed) || self.server_key.load(Ordering::Relaxed)
+        }
     }
 
     pub fn is_muted(&self) -> bool {
@@ -207,4 +222,36 @@ fn build_stream(
     };
 
     res.map_err(|e| format!("failed to build audio stream: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paddle_ownership_ignores_delayed_server_key_echo() {
+        let ctrl = SidetoneControl::new(700, false);
+
+        // Keyboard / server keying works normally when paddle does not own TX.
+        ctrl.set_server_key(true);
+        assert!(ctrl.is_key_down());
+        ctrl.set_server_key(false);
+        assert!(!ctrl.is_key_down());
+
+        // Paddle press takes ownership; delayed server echo cannot stretch release.
+        ctrl.set_paddle_key(true);
+        assert!(ctrl.is_key_down());
+        ctrl.set_server_key(true); // echoed `!key 1` arrives from server
+        ctrl.set_paddle_key(false); // paddle releases first
+        assert!(
+            !ctrl.is_key_down(),
+            "delayed server `!key 0` must not keep sidetone held after paddle release"
+        );
+        ctrl.set_server_key(false);
+
+        // Once ownership is released (on `!tx 0` or non-empty `!buf`), server keying resumes.
+        ctrl.release_paddle_ownership();
+        ctrl.set_server_key(true);
+        assert!(ctrl.is_key_down());
+    }
 }

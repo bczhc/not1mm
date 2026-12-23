@@ -238,7 +238,6 @@ impl App {
                 ServerEvent::Tx(on) => self.tx = on,
                 ServerEvent::Key(on) => {
                     self.server_key = on;
-                    sidetone.set_server_key(on);
                 }
                 ServerEvent::Wpm(wpm) => {
                     self.wpm = wpm;
@@ -313,6 +312,7 @@ impl App {
         }
         sidetone.set_paddle_key(false);
         sidetone.set_server_key(false);
+        sidetone.release_paddle_ownership();
         self.paddle_key = false;
         self.server_key = false;
         self.set_notice("Aborted TX");
@@ -412,6 +412,7 @@ impl App {
                         // Ignore leading space when idle.
                     }
                     Some(norm) => {
+                        sidetone.release_paddle_ownership();
                         client.push(norm.to_string());
                     }
                     None => {
@@ -809,7 +810,13 @@ fn main() -> io::Result<()> {
     }));
 
     let endpoint = format!("{}:{}", cli.addr, cli.port);
-    let client = ServerClient::spawn(cli.addr.clone(), cli.port, cli.wpm, cli.bk_delay);
+    let client = ServerClient::spawn(
+        cli.addr.clone(),
+        cli.port,
+        cli.wpm,
+        cli.bk_delay,
+        Some(sidetone_ctrl.clone()),
+    );
     let initial_wpm = cli.wpm.unwrap_or(20.0);
 
     let paddle = if cli.no_paddle {

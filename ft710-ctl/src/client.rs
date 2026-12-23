@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::audio::SidetoneControl;
 use crate::protocol::{format_wpm, ServerEvent};
 
 /// Commands sent from UI/caller to the background client thread.
@@ -84,17 +85,29 @@ pub struct ServerClient {
 impl ServerClient {
     /// Spawn a background client that connects to `addr:port`, subscribes to live events,
     /// polls rig frequency/mode periodically, and automatically reconnects on disconnect.
+    ///
+    /// When `sidetone` is provided, `!key` events drive the PC sidetone directly from the
+    /// blocking TCP reader thread (sub-millisecond precision, bypassing TUI frame polling).
     pub fn spawn(
         addr: String,
         port: u16,
         initial_wpm: Option<f64>,
         initial_bk_delay_ms: Option<u64>,
+        sidetone: Option<SidetoneControl>,
     ) -> Self {
         let (req_tx, req_rx) = mpsc::channel();
         let (notice_tx, notice_rx) = mpsc::channel();
 
         thread::spawn(move || {
-            connection_loop(&addr, port, initial_wpm, initial_bk_delay_ms, req_rx, notice_tx);
+            connection_loop(
+                &addr,
+                port,
+                initial_wpm,
+                initial_bk_delay_ms,
+                sidetone,
+                req_rx,
+                notice_tx,
+            );
         });
 
         Self {
@@ -153,6 +166,7 @@ fn connection_loop(
     port: u16,
     mut initial_wpm: Option<f64>,
     mut initial_bk_delay_ms: Option<u64>,
+    sidetone: Option<SidetoneControl>,
     req_rx: Receiver<ClientRequest>,
     notice_tx: Sender<ClientNotice>,
 ) {
@@ -205,8 +219,9 @@ fn connection_loop(
         {
             let pending = Arc::clone(&pending);
             let notice_tx = notice_tx.clone();
+            let sidetone = sidetone.clone();
             thread::spawn(move || {
-                reader_loop(reader_stream, pending, notice_tx, closed_tx);
+                reader_loop(reader_stream, pending, sidetone, notice_tx, closed_tx);
             });
         }
 
@@ -325,6 +340,7 @@ fn connection_loop(
 fn reader_loop(
     stream: TcpStream,
     pending: Arc<Mutex<VecDeque<PendingReply>>>,
+    sidetone: Option<SidetoneControl>,
     notice_tx: Sender<ClientNotice>,
     closed_tx: Sender<String>,
 ) {
@@ -334,10 +350,16 @@ fn reader_loop(
         line.clear();
         match reader.read_line(&mut line) {
             Ok(0) => {
+                if let Some(ref st) = sidetone {
+                    st.set_server_key(false);
+                }
                 let _ = closed_tx.send("server closed connection".into());
                 break;
             }
             Err(e) => {
+                if let Some(ref st) = sidetone {
+                    st.set_server_key(false);
+                }
                 let _ = closed_tx.send(e.to_string());
                 break;
             }
@@ -347,6 +369,19 @@ fn reader_loop(
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.starts_with('!') {
             if let Some(ev) = ServerEvent::parse(trimmed) {
+                if let Some(ref st) = sidetone {
+                    match &ev {
+                        ServerEvent::Key(on) => st.set_server_key(*on),
+                        ServerEvent::Tx(false) => {
+                            st.set_server_key(false);
+                            st.release_paddle_ownership();
+                        }
+                        ServerEvent::Buf(buf) if !buf.is_empty() => {
+                            st.release_paddle_ownership();
+                        }
+                        _ => {}
+                    }
+                }
                 let _ = notice_tx.send(ClientNotice::Event(ev));
             }
             continue;

@@ -39,12 +39,12 @@ cargo build --release
 | `PgUp` / `PgDn` | Coarse threshold (`±5%` / `±2.0` dB) |
 | `Shift+↑` / `Shift+↓` | Adjust squelch hang time (`±100` ms, `0..=5000` ms, default `400` ms) |
 | `[` / `]` | Fine-adjust squelch hang time (`±50` ms) |
-| Mouse click / drag / scroll on bars | Set threshold or hang time slider directly |
+| Mouse click / drag / scroll on bars | Set threshold / hang sliders, or click `Floor` (`-∞dB` / `-20dB`), `SOUND/MUTED`, `DOT` |
 | `Shift+←` / `Shift+→` | Adjust CW pitch (`±10` Hz, default `700` Hz) |
 | `Tab` | Switch mode (`Purity ±60Hz` / `Narrow 1-bin` / `Level dBFS`) |
 | `Space` | Toggle bypass (raw pass-through A/B compare; hides red dot overlay) |
+| `m` | Toggle master audio mute (silences output while keeping detection & red dot active) |
 | `o` | Toggle Wayland top-right red dot overlay (`--no-overlay`, `--dot-size`, `--dot-margin`) |
-| `m` | Toggle closed floor (`-∞ dB` full mute / `-20 dB` soft dim) |
 | `+` / `-` | Adjust output gain |
 | `q` / `Esc` / `Ctrl+C` | Quit |
 

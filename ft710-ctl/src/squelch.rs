@@ -108,6 +108,7 @@ pub struct SquelchParams {
     pub level_threshold_db: f32,
     pub hang_ms: u32,
     pub bypass: bool,
+    pub mute: bool,
     pub soft_dim: bool,
     pub output_gain: f32,
 }
@@ -121,6 +122,7 @@ impl Default for SquelchParams {
             level_threshold_db: DEFAULT_LEVEL_THRESHOLD_DB,
             hang_ms: DEFAULT_HANG_MS,
             bypass: false,
+            mute: false,
             soft_dim: false,
             output_gain: 1.0,
         }
@@ -301,7 +303,7 @@ impl CwSquelch {
                     self.warmup_samples -= 1;
                 }
                 last_threshold_hit = false;
-                *s = if params.bypass {
+                *s = if params.bypass && !params.mute {
                     (x_delayed * params.output_gain).clamp(-1.0, 1.0)
                 } else {
                     0.0
@@ -349,7 +351,9 @@ impl CwSquelch {
             }
 
             // 4. Smooth gain ramp (3 ms attack, 45 ms release) applied to the lookahead-delayed audio
-            let target_gain = if params.bypass || self.gate_open {
+            let target_gain = if params.mute {
+                0.0
+            } else if params.bypass || self.gate_open {
                 1.0
             } else {
                 closed_gain
@@ -659,5 +663,35 @@ mod tests {
             }
         }
         assert!(opened);
+    }
+
+    #[test]
+    fn mute_silences_output_while_preserving_detection() {
+        let sr = 48_000;
+        let mut sq = CwSquelch::new(sr);
+        let params = SquelchParams {
+            mode: SquelchMode::Purity,
+            pitch_hz: 700.0,
+            purity_threshold_pct: 45.0,
+            hang_ms: 200,
+            mute: true,
+            ..Default::default()
+        };
+
+        let mut buf = [0.0f32; 128];
+        let mut phase = 0.0f32;
+        let mut detected = false;
+        for _ in 0..80 {
+            buf.fill(0.0);
+            add_sine(&mut buf, sr as f32, 700.0, 0.5, &mut phase);
+            let m = sq.process(&mut buf, &params);
+            if m.gate_open && m.threshold_hit {
+                detected = true;
+            }
+            for &sample in &buf {
+                assert_eq!(sample, 0.0, "muted output must be completely silent");
+            }
+        }
+        assert!(detected, "detection must still work while muted");
     }
 }

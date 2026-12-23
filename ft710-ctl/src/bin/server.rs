@@ -4,8 +4,12 @@
 //! - CW keying over a serial port (default DTR = key carrier, RTS = PTT TX hold).
 //! - Rig frequency/mode via direct FT-710 CAT over serial (`FA;` / `MD0;`).
 //!
-//! Supports both one-shot contest macros (`not1mm`) and real-time streaming keyboard
-//! keying with live push events (`morse-keyer`). See `API.md` for the full protocol.
+//! Automatically detects the FT-710's CP2105 dual USB-UART bridge (`VID=10c4, PID=ea70`,
+//! `if00` = CAT, `if01` = CW keyer) and transparently reconnects across USB unplug/replug
+//! or `/dev/ttyUSB*` renumbering without restarting `server`.
+//!
+//! Supports one-shot contest macros (`not1mm`), real-time streaming keyboard keying, and
+//! direct real-time paddle keying (`morse-keyer`). See `API.md` for the full protocol.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -24,7 +28,7 @@ use ft710_ctl::protocol::{
     format_buf_reply, format_wpm, Command, ServerEvent, DEFAULT_ADDR, DEFAULT_BK_DELAY_MS,
     DEFAULT_PORT,
 };
-use ft710_ctl::rig::{CatExchange, CatStatus, RigCat};
+use ft710_ctl::rig::{find_ft710_ports, serial_port_alive, CatExchange, CatStatus, RigCat};
 
 #[derive(Parser)]
 #[command(
@@ -32,9 +36,9 @@ use ft710_ctl::rig::{CatExchange, CatStatus, RigCat};
     about = "Yaesu FT-710 TCP CW keyer + CAT daemon (ft710-ctl)"
 )]
 struct Cli {
-    /// Serial device for CW keying
-    #[arg(long, default_value = "/dev/ttyUSB1")]
-    serial: String,
+    /// Serial device for CW keying (omit to auto-detect FT-710 CP2105 if01)
+    #[arg(long)]
+    serial: Option<String>,
 
     /// Keying line (carrier): dtr or rts
     #[arg(long, default_value = "dtr")]
@@ -64,9 +68,9 @@ struct Cli {
     #[arg(long, default_value_t = 20.0)]
     wpm: f64,
 
-    /// Rig CAT serial device
-    #[arg(long, default_value = "/dev/ttyUSB0")]
-    rig_device: String,
+    /// Rig CAT serial device (omit to auto-detect FT-710 CP2105 if00)
+    #[arg(long)]
+    rig_device: Option<String>,
 
     /// Rig CAT serial baud rate
     #[arg(long, default_value_t = 38400)]
@@ -121,7 +125,7 @@ impl Logger {
                 ),
             ),
             CatStatus::Disabled => {
-                self.log("rig/cat", format_args!("-> {:?} (disabled)", ex.cmd));
+                self.log("rig/cat", format_args!("-> {:?} (not connected)", ex.cmd));
             }
             CatStatus::Error(err) => self.log(
                 "rig/cat",
@@ -157,8 +161,14 @@ fn parse_line(name: &str) -> Option<Line> {
     }
 }
 
+struct OpenKeyerPort {
+    path: String,
+    port: Box<dyn SerialPort>,
+}
+
 struct KeyerHardware {
-    port: Option<Box<dyn SerialPort>>,
+    dry_run: bool,
+    open: Option<OpenKeyerPort>,
     key_line: Line,
     ptt_line: Option<Line>,
     invert: bool,
@@ -166,35 +176,72 @@ struct KeyerHardware {
 }
 
 impl KeyerHardware {
+    fn is_connected(&self) -> bool {
+        self.open.is_some()
+    }
+
+    fn current_path(&self) -> Option<&str> {
+        self.open.as_ref().map(|o| o.path.as_str())
+    }
+
+    fn attach(&mut self, path: String, port: Box<dyn SerialPort>) {
+        self.open = Some(OpenKeyerPort { path, port });
+    }
+
+    /// Passive health check; if the USB keyer port vanished, drops the stale handle and
+    /// returns the lost path.
+    fn check_health(&mut self) -> Option<String> {
+        let alive = match self.open.as_mut() {
+            Some(o) => serial_port_alive(&o.path, o.port.as_mut()),
+            None => return None,
+        };
+        if !alive {
+            self.open.take().map(|o| o.path)
+        } else {
+            None
+        }
+    }
+
     fn set_line(&mut self, role: &str, line: Line, on: bool) {
         let state_str = if on { "ON" } else { "OFF" };
         let level = if self.invert { !on } else { on };
         let level_str = if level { "high" } else { "low" };
 
-        let Some(port) = self.port.as_mut() else {
+        if self.dry_run {
+            self.logger
+                .log(role, format_args!("{} {state_str} (dry-run)", line.label()));
+            return;
+        }
+
+        let Some(open) = self.open.as_mut() else {
             self.logger.log(
                 role,
-                format_args!("{} {state_str} (dry-run)", line.label()),
+                format_args!("{} {state_str} (disconnected)", line.label()),
             );
             return;
         };
 
         let res = match line {
-            Line::Dtr => port.write_data_terminal_ready(level),
-            Line::Rts => port.write_request_to_send(level),
+            Line::Dtr => open.port.write_data_terminal_ready(level),
+            Line::Rts => open.port.write_request_to_send(level),
         };
         match res {
             Ok(()) => self.logger.log(
                 role,
                 format_args!("{} {state_str} (level={level_str})", line.label()),
             ),
-            Err(e) => self.logger.log(
-                role,
-                format_args!(
-                    "{} {state_str} (level={level_str}) ERR: {e}",
-                    line.label()
-                ),
-            ),
+            Err(e) => {
+                let path = open.path.clone();
+                self.logger.log(
+                    role,
+                    format_args!(
+                        "{} {state_str} (level={level_str}) ERR: {e} — dropping {path}",
+                        line.label()
+                    ),
+                );
+                eprintln!("ft710-ctl: keyer disconnected ({path}: {e})");
+                self.open = None;
+            }
         }
     }
 
@@ -212,6 +259,20 @@ impl KeyerHardware {
         self.key(false);
         self.ptt(false);
     }
+}
+
+fn open_keyer_port(path: &str, invert: bool) -> Result<Box<dyn SerialPort>, serialport::Error> {
+    let mut port = serialport::new(path, 9600).open()?;
+    // Immediately force key & PTT inactive so opening never causes a spurious TX spike.
+    let _ = port.write_data_terminal_ready(invert);
+    let _ = port.write_request_to_send(invert);
+    Ok(port)
+}
+
+fn open_cat_port(path: &str, baud: u32) -> Result<Box<dyn SerialPort>, serialport::Error> {
+    serialport::new(path, baud)
+        .timeout(Duration::from_millis(500))
+        .open()
 }
 
 struct ServerState {
@@ -524,6 +585,119 @@ fn tick_loop(state: Arc<Mutex<ServerState>>, hub: Arc<Mutex<EventHub>>, running:
     }
 }
 
+struct MonitorConfig {
+    dry_run: bool,
+    no_rig: bool,
+    serial_override: Option<String>,
+    rig_override: Option<String>,
+    rig_baud: u32,
+    invert: bool,
+    key_label: String,
+    ptt_label: String,
+}
+
+/// Background USB hot-plug monitor: detects FT-710 disconnect even while idle, aborts TX cleanly,
+/// and automatically reconnects both CAT (`if00`) and CW keyer (`if01`) when replugged.
+fn rig_monitor_loop(
+    cfg: MonitorConfig,
+    state: Arc<Mutex<ServerState>>,
+    hub: Arc<Mutex<EventHub>>,
+    rig: Arc<RigCat>,
+    running: Arc<AtomicBool>,
+) {
+    let mut last_keyer_err = String::new();
+    let mut last_cat_err = String::new();
+
+    while running.load(Ordering::Relaxed) {
+        // Sleep 1s in 50ms slices so Ctrl+C exits promptly.
+        for _ in 0..20 {
+            if !running.load(Ordering::Relaxed) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+
+        // 1. Passive health checks on currently open handles.
+        if !cfg.dry_run {
+            let mut s = state.lock().unwrap();
+            if let Some(lost) = s.hw.check_health() {
+                eprintln!("ft710-ctl: keyer disconnected ({lost})");
+                if s.engine.is_busy() || s.manual_key_owner.is_some() {
+                    s.manual_key_owner = None;
+                    let delta = s.engine.abort();
+                    apply_delta_locked(&mut s, &hub, delta);
+                }
+            }
+        }
+        if !cfg.no_rig {
+            if let Some(lost) = rig.check_health() {
+                eprintln!("ft710-ctl: rig CAT disconnected ({lost})");
+            }
+        }
+
+        // 2. Reconnect any missing enabled port (serial open happens outside locks!).
+        let need_keyer = !cfg.dry_run && !state.lock().unwrap().hw.is_connected();
+        let need_cat = !cfg.no_rig && !rig.is_connected();
+        if !need_keyer && !need_cat {
+            continue;
+        }
+
+        let detected = if (need_keyer && cfg.serial_override.is_none())
+            || (need_cat && cfg.rig_override.is_none())
+        {
+            find_ft710_ports()
+        } else {
+            Default::default()
+        };
+
+        if need_keyer {
+            let target = cfg.serial_override.as_ref().or(detected.keyer.as_ref());
+            if let Some(path) = target {
+                match open_keyer_port(path, cfg.invert) {
+                    Ok(port) => {
+                        state.lock().unwrap().hw.attach(path.clone(), port);
+                        last_keyer_err.clear();
+                        println!(
+                            "ft710-ctl: keyer connected on {path} (key {}, ptt {})",
+                            cfg.key_label, cfg.ptt_label
+                        );
+                    }
+                    Err(e) => {
+                        let msg = format!("{path}: {e}");
+                        if last_keyer_err != msg {
+                            eprintln!("ft710-ctl: waiting to open keyer {msg}");
+                            last_keyer_err = msg;
+                        }
+                    }
+                }
+            }
+        }
+
+        if need_cat {
+            let target = cfg.rig_override.as_ref().or(detected.cat.as_ref());
+            if let Some(path) = target {
+                match open_cat_port(path, cfg.rig_baud) {
+                    Ok(port) => {
+                        rig.attach(path.clone(), port);
+                        last_cat_err.clear();
+                        println!(
+                            "ft710-ctl: rig CAT connected on {path} ({} baud)",
+                            cfg.rig_baud
+                        );
+                    }
+                    Err(e) => {
+                        let msg = format!("{path}: {e}");
+                        if last_cat_err != msg {
+                            eprintln!("ft710-ctl: waiting to open rig CAT {msg}");
+                            last_cat_err = msg;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     let logger = Logger::new(cli.verbose);
@@ -556,41 +730,49 @@ fn main() {
         }
     };
 
-    let port = if cli.dry_run {
-        None
+    // Initial auto-detection (never fatal if FT-710 is unplugged; monitor thread will reconnect).
+    let detected = if (!cli.dry_run && cli.serial.is_none()) || (!cli.no_rig && cli.rig_device.is_none())
+    {
+        find_ft710_ports()
     } else {
-        match serialport::new(&cli.serial, 9600).open() {
-            Ok(mut p) => {
-                let _ = p.write_data_terminal_ready(cli.invert);
-                let _ = p.write_request_to_send(cli.invert);
-                Some(p)
-            }
-            Err(e) => {
-                eprintln!("failed to open {}: {e}", cli.serial);
-                std::process::exit(1);
-            }
-        }
+        Default::default()
     };
 
-    let rig = Arc::new(RigCat::new(if cli.no_rig {
+    let initial_keyer = if cli.dry_run {
         None
     } else {
-        match serialport::new(&cli.rig_device, cli.rig_baud)
-            .timeout(Duration::from_millis(500))
-            .open()
-        {
-            Ok(p) => Some(p),
+        let target = cli.serial.as_ref().or(detected.keyer.as_ref());
+        target.and_then(|path| match open_keyer_port(path, cli.invert) {
+            Ok(port) => Some(OpenKeyerPort {
+                path: path.clone(),
+                port,
+            }),
             Err(e) => {
-                eprintln!("failed to open rig {}: {e}", cli.rig_device);
+                eprintln!("ft710-ctl: failed to open keyer {path}: {e} (will keep retrying)");
                 None
             }
-        }
-    }));
+        })
+    };
 
+    let initial_cat = if cli.no_rig {
+        None
+    } else {
+        let target = cli.rig_device.as_ref().or(detected.cat.as_ref());
+        target.and_then(|path| match open_cat_port(path, cli.rig_baud) {
+            Ok(port) => Some((path.clone(), port)),
+            Err(e) => {
+                eprintln!("ft710-ctl: failed to open rig CAT {path}: {e} (will keep retrying)");
+                None
+            }
+        })
+    };
+
+    let rig = Arc::new(RigCat::new(initial_cat));
     let state = Arc::new(Mutex::new(ServerState {
         engine: KeyerEngine::with_manual_ptt_hang(cli.wpm, cli.ptt_hang_ms.saturating_mul(1_000)),
         hw: KeyerHardware {
-            port,
+            dry_run: cli.dry_run,
+            open: initial_keyer,
             key_line,
             ptt_line,
             invert: cli.invert,
@@ -615,6 +797,28 @@ fn main() {
         thread::spawn(move || tick_loop(state, hub, running))
     };
 
+    let monitor_handle = if !cli.dry_run || !cli.no_rig {
+        let cfg = MonitorConfig {
+            dry_run: cli.dry_run,
+            no_rig: cli.no_rig,
+            serial_override: cli.serial.clone(),
+            rig_override: cli.rig_device.clone(),
+            rig_baud: cli.rig_baud,
+            invert: cli.invert,
+            key_label: cli.line.clone(),
+            ptt_label: cli.ptt_line.clone(),
+        };
+        let state = Arc::clone(&state);
+        let hub = Arc::clone(&hub);
+        let rig = Arc::clone(&rig);
+        let running = Arc::clone(&running);
+        Some(thread::spawn(move || {
+            rig_monitor_loop(cfg, state, hub, rig, running);
+        }))
+    } else {
+        None
+    };
+
     let addr = format!("{}:{}", cli.addr, cli.port);
     let listener = match TcpListener::bind(&addr) {
         Ok(l) => l,
@@ -628,12 +832,24 @@ fn main() {
     let keyer_desc = if cli.dry_run {
         "dry-run (no serial)".to_string()
     } else {
-        format!("{} (key {}, ptt {})", cli.serial, cli.line, cli.ptt_line)
+        match state.lock().unwrap().hw.current_path() {
+            Some(p) => format!("{p} (key {}, ptt {})", cli.line, cli.ptt_line),
+            None => format!(
+                "waiting for FT-710 ({})",
+                cli.serial.as_deref().unwrap_or("CP2105 if01")
+            ),
+        }
     };
     let rig_desc = if cli.no_rig {
         "disabled".to_string()
     } else {
-        cli.rig_device.clone()
+        match rig.current_path() {
+            Some(p) => format!("{p} ({} baud)", cli.rig_baud),
+            None => format!(
+                "waiting for FT-710 ({})",
+                cli.rig_device.as_deref().unwrap_or("CP2105 if00")
+            ),
+        }
     };
     println!(
         "ft710-ctl server listening on {addr}, keyer: {keyer_desc}, rig CAT: {rig_desc}, {} WPM{}",
@@ -666,6 +882,9 @@ fn main() {
     // Ensure key and PTT are safely released on exit.
     running.store(false, Ordering::SeqCst);
     let _ = tick_handle.join();
+    if let Some(h) = monitor_handle {
+        let _ = h.join();
+    }
     {
         let mut s = state.lock().unwrap();
         let _ = s.engine.abort();

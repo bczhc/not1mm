@@ -16,7 +16,7 @@ Pure-Rust CW keyer & Yaesu FT-710 CAT control toolkit.
 ```bash
 cargo build --release
 
-# 1. Start the daemon (defaults match FT-710 CP2105: /dev/ttyUSB0 CAT, /dev/ttyUSB1 DTR/RTS)
+# 1. Start the daemon (auto-detects FT-710 CP2105 CAT/keyer ports & auto-reconnects on replug)
 ./target/release/server
 
 # Or run without touching serial hardware (practice / testing):

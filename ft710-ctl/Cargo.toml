@@ -28,4 +28,4 @@ ctrlc = "3"
 keyer-lib = { git = "ssh://git@github.com/bczhc/cw-keyer.git", rev = "3108ad995286f9c9764daf8723a363fdc6e47499" }
 libpulse-binding = "2"
 ratatui = "0.29"
-serialport = "4"
+serialport = { version = "4", features = ["usbportinfo-interface"] }

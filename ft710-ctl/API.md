@@ -307,7 +307,7 @@ Timing follows standard PARIS / ITU ratios (`1 unit = 1.2 / WPM` seconds):
 ```text
 server [OPTIONS]
 
-  --serial <PATH>        Serial device for CW keying [default: /dev/ttyUSB1]
+  --serial <PATH>        Serial device for CW keying [default: auto-detect FT-710 CP2105 if01]
   --line <dtr|rts>       Keying line (carrier) [default: dtr]
   --ptt-line <rts|dtr|off>  PTT line (TX hold) [default: rts]
   --invert               Invert line polarity (active low)
@@ -315,9 +315,11 @@ server [OPTIONS]
   --addr <ADDR>          TCP listen address [default: 127.0.0.1]
   --port <PORT>          TCP listen port [default: 6789]
   --wpm <WPM>            Initial keying speed [default: 20]
-  --rig-device <PATH>    Rig CAT serial device [default: /dev/ttyUSB0]
+  --rig-device <PATH>    Rig CAT serial device [default: auto-detect FT-710 CP2105 if00]
   --rig-baud <BAUD>      Rig CAT serial baud rate [default: 38400]
   --no-rig               Disable rig CAT control
   --ptt-hang-ms <MS>     PTT break-in delay in ms after manual `\key 0` (alias: `--bk-delay`) [default: 500]
   -v, --verbose          Log all API traffic, push events, and radio serial (CAT + DTR/RTS) activity
 ```
+
+> **Auto-detection & Hot-plug**: By default `server` automatically discovers the Yaesu FT-710's Silicon Labs CP2105 USB bridge (`VID=10c4, PID=ea70`, `if00` = Enhanced COM CAT, `if01` = Standard COM CW keyer), starts cleanly even if the rig is unplugged, and automatically reconnects across USB unplug/replug or `/dev/ttyUSB*` renumbering.

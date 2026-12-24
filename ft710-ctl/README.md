@@ -10,8 +10,8 @@ Pure-Rust CW keyer, RX CW Squelch, hardware LED/charger controller, and Yaesu FT
   - **Wayland `zwlr_layer_shell_v1` top-right red dot overlay**: no-hang threshold indicator, click-through, hidden in bypass, toggleable via `o`.
   - **Pico USB interface** (`cw-keyer/interface/pico`, auto-detected USB `c0de:cafe`):
     - Real-time paddle input (`keyer-lib` two-stage debouncer + Ultimatic / Iambic-B / Iambic-A / Straight).
-    - Downstream `GP4` PWM afterglow CW signal LED (follows no-hang threshold hit, independent of `o`).
-    - Downstream `GP5` TX charger optocoupler control (`HIGH` during radio TX, `LOW` on RX / disconnect).
+    - Downstream `GP14` active-LOW PWM afterglow CW signal LED (follows no-hang threshold hit, independent of `o`).
+    - Downstream `GP4` active-LOW TX / charger control (`LOW` during radio TX, `HIGH` with internal pull-up on RX / disconnect).
   - **Low-latency PC sidetone (`cpal`)**: driven directly from the TCP reader and paddle threads with live volume control and `Ctrl+B` Radio TX on/off (beep-only practice mode).
   - **Collapsible Keyboard Keyer**: hidden by default so RX squelch keys work immediately; press **`Ctrl+K`** anytime to show/hide live keyboard keying.
 
@@ -78,4 +78,4 @@ cargo build --release
 ## Documentation
 
 - [API.md](./API.md) — `server` TCP protocol specification.
-- [PICO_PROTOCOL.md](./PICO_PROTOCOL.md) — Pico USB CDC single-byte protocol & RP2040 pinout (`GP2`/`GP3` paddles, `GP4` PWM afterglow LED, `GP5` TX charger).
+- [PICO_PROTOCOL.md](./PICO_PROTOCOL.md) — Pico USB CDC single-byte protocol & RP2040 pinout (`GP2`/`GP3` paddles, `GP4` active-LOW TX/charger, `GP14` active-LOW PWM afterglow LED).

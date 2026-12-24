@@ -4,7 +4,7 @@
 //! - Ultra-low-latency PipeWire/PulseAudio FT-710 RX audio pass-through & AGC-invariant CW Squelch
 //! - Wayland `zwlr_layer_shell_v1` top-right red dot overlay (no-hang, click-through)
 //! - Pico USB paddle interface (`keyer-lib` debouncer + Ultimatic/Iambic-B/Iambic-A/Straight)
-//!   with downstream hardware outputs: `GP4` PWM afterglow CW LED & `GP5` TX charger control
+//!   with downstream hardware outputs: `GP14` active-LOW PWM afterglow CW LED & `GP4` active-LOW TX charger control
 //! - Lock-free low-latency PC sidetone (`cpal`) with sub-millisecond TCP reader sync
 //! - Collapsible live keyboard Morse keyer (hidden by default, toggled anytime via `Ctrl+K`)
 
@@ -2239,7 +2239,7 @@ fn main() -> io::Result<()> {
         }
     };
 
-    // Paired Pico downstream control handle (GP4 PWM CW LED + GP5 TX charger).
+    // Paired Pico downstream control handle (GP14 active-LOW PWM CW LED + GP4 active-LOW TX charger).
     let (pico_out, pico_out_rx) = PicoOutputControl::channel();
 
     // Start TCP client to ft710-ctl server (drives sidetone on `!key` and Pico charger on `!tx`).

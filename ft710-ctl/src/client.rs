@@ -89,7 +89,7 @@ impl ServerClient {
     ///
     /// When `sidetone` is provided, `!key` events drive the PC sidetone directly from the
     /// blocking TCP reader thread (sub-millisecond precision, bypassing TUI frame polling).
-    /// When `pico_output` is provided, `!tx` events drive the Pico charger pin (`GP5`) directly.
+    /// When `pico_output` is provided, `!tx` events drive the Pico TX/charger pin (`GP4`, active-LOW) directly.
     pub fn spawn(
         addr: String,
         port: u16,

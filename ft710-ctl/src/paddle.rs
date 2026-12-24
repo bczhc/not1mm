@@ -64,8 +64,8 @@ impl PicoOutputReceiver {
 }
 
 /// Lock-free, cloneable handle for driving downstream Pico outputs:
-/// - `GP4` (`PWM_SLICE2` Ch A): CW signal LED (`0x10` off / `0x11` on)
-/// - `GP5`: XT60 charger control (`0x20` off on RX / `0x21` on during TX)
+/// - `GP14` (`PWM_SLICE7` Ch A, active-LOW): CW signal LED (`0x10` off/HIGH / `0x11` on/LOW)
+/// - `GP4` (output + pull-up, active-LOW): TX / charger control (`0x20` off/HIGH on RX / `0x21` on/LOW on TX)
 ///
 /// Safe to call directly from real-time audio callbacks and TCP reader threads.
 #[derive(Clone)]
@@ -94,7 +94,7 @@ impl PicoOutputControl {
         (ctrl, rx)
     }
 
-    /// Update the Pico CW signal LED target (`GP4` PWM).
+    /// Update the Pico CW signal LED target (`GP14` active-LOW PWM).
     #[inline]
     pub fn set_signal_led(&self, on: bool) {
         if self.led_on.swap(on, Ordering::AcqRel) != on {
@@ -104,7 +104,7 @@ impl PicoOutputControl {
         }
     }
 
-    /// Update the Pico XT60 charger control pin (`GP5`: HIGH on TX, LOW on RX).
+    /// Update the Pico TX / charger control pin (`GP4`: LOW on TX, HIGH on RX).
     #[inline]
     pub fn set_charger(&self, on: bool) {
         if self.charger_on.swap(on, Ordering::AcqRel) != on {

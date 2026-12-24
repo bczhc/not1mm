@@ -12,8 +12,8 @@ Changes:
     AGC-invariant 700 Hz CW Squelch (5-bin spectral purity / narrow 1-bin / level modes,
     group-delay lookahead, interactive threshold/volume/hang sliders, clickable Floor, master Mute,
     Wayland layer-shell top-right red dot overlay), Pico USB interface (paddle input with
-    `keyer-lib` debouncer + Ultimatic/Iambic/Straight, `GP4` PWM afterglow CW signal LED, `GP5`
-    TX charger control), low-latency PC sidetone (`cpal`), `Ctrl+B` beep-only practice mode, and
+    `keyer-lib` debouncer + Ultimatic/Iambic/Straight, `GP14` active-LOW PWM afterglow CW signal LED, `GP4`
+    active-LOW TX charger control), low-latency PC sidetone (`cpal`), `Ctrl+B` beep-only practice mode, and
     a collapsible live keyboard keyer (`Ctrl+K`).
 - F-keys send through `ft710-ctl` `server`; a busy marker is shown, and F-keys are
   ignored while sending.

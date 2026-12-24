@@ -8,7 +8,7 @@ Pure-Rust CW keyer, RX CW Squelch, hardware LED/charger controller, and Yaesu FT
 - **`cw-tui`**: Unified real-time CW station console combining:
   - **Ultra-low-latency PipeWire/PulseAudio RX CW Squelch**: AGC-invariant 5-bin spectral purity (`Purity ±60Hz` / `Narrow 1-bin` / `Level dBFS`), 12.7 ms group-delay lookahead (zero clipped first dit), smooth Volume (`0..=200%`), Hang (`0..=5000 ms`), Threshold sliders (keyboard + mouse), clickable closed `Floor` (`-∞dB` / `-20dB`), master audio `Mute` (`m`), and `Bypass` (`Space`).
   - **Wayland `zwlr_layer_shell_v1` top-right red dot overlay**: no-hang threshold indicator, click-through, hidden in bypass, toggleable via `o`.
-  - **Pico USB interface** (`cw-keyer/interface/pico`, auto-detected USB `c0de:cafe`):
+  - **Pico USB interface** (`../pico-interface`, auto-detected USB `c0de:cafe`):
     - Real-time paddle input (`keyer-lib` two-stage debouncer + Ultimatic / Iambic-B / Iambic-A / Straight).
     - Downstream `GP14` active-LOW PWM afterglow CW signal LED (follows no-hang threshold hit, independent of `o`).
     - Downstream `GP4` active-LOW TX / charger control (`LOW` during radio TX, `HIGH` with internal pull-up on RX / disconnect).

@@ -1,6 +1,6 @@
 # Pico Keyer Interface — Pinout & USB CDC Protocol
 
-Firmware source: `~/code/cw-keyer/interface/pico`
+Firmware source: `../pico-interface`
 
 USB device identity:
 - **VID**: `0xc0de`

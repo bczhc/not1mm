@@ -24,8 +24,9 @@ use pulse::time::MicroSeconds;
 
 use crate::overlay::OverlayDot;
 use crate::paddle::PicoOutputControl;
+use crate::rx_log::RxEventLogger;
 use crate::squelch::{
-    CwSquelch, SquelchMode, SquelchParams, DEFAULT_CW_PITCH_HZ, DEFAULT_HANG_MS,
+    CwSquelch, SquelchMode, SquelchParams, ThresholdEdge, DEFAULT_CW_PITCH_HZ, DEFAULT_HANG_MS,
     DEFAULT_LEVEL_THRESHOLD_DB, DEFAULT_PURITY_THRESHOLD_PCT, MAX_CW_PITCH_HZ, MAX_HANG_MS,
     MAX_LEVEL_THRESHOLD_DB, MAX_PURITY_THRESHOLD_PCT, MIN_CW_PITCH_HZ, MIN_HANG_MS,
     MIN_LEVEL_THRESHOLD_DB, MIN_PURITY_THRESHOLD_PCT,
@@ -213,6 +214,7 @@ impl RxAudioHandle {
         cfg: RxAudioConfig,
         overlay: Option<OverlayDot>,
         pico_output: Option<PicoOutputControl>,
+        logger: Option<RxEventLogger>,
     ) -> Result<Self, String> {
         let shared = Arc::new(SharedRxAudio::from_config(&cfg, overlay, pico_output));
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -227,6 +229,7 @@ impl RxAudioHandle {
                     cfg.rate,
                     cfg.frames,
                     shared_bg,
+                    logger,
                     ready_tx,
                 );
             })
@@ -273,10 +276,36 @@ impl Drop for RxAudioHandle {
 
 // ── PipeWire / PulseAudio low-latency bridge ───────────────────────────────────
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LoggedParamKey {
+    mode: u8,
+    pitch_hz: u32,
+    thresh_x10: i32,
+    bypass: bool,
+}
+
+impl LoggedParamKey {
+    fn from_params(p: &SquelchParams) -> Self {
+        let thresh = match p.mode {
+            SquelchMode::Purity | SquelchMode::Narrow => p.purity_threshold_pct,
+            SquelchMode::Level => p.level_threshold_db,
+        };
+        Self {
+            mode: p.mode.to_u8(),
+            pitch_hz: p.pitch_hz.round() as u32,
+            thresh_x10: (thresh * 10.0).round() as i32,
+            bypass: p.bypass,
+        }
+    }
+}
+
 struct BridgeState {
     play: Rc<RefCell<Stream>>,
     squelch: CwSquelch,
     shared: Arc<SharedRxAudio>,
+    logger: Option<RxEventLogger>,
+    last_param_key: LoggedParamKey,
+    edges: Vec<ThresholdEdge>,
     samples: Vec<f32>,
     out_bytes: Vec<u8>,
 }
@@ -329,9 +358,20 @@ fn run_audio_loop(
     rate: u32,
     frames: u32,
     shared: Arc<SharedRxAudio>,
+    logger: Option<RxEventLogger>,
     ready_tx: mpsc::Sender<Result<(), String>>,
 ) {
-    if run_audio_inner(&source, sink.as_deref(), rate, frames, &shared, ready_tx).is_err() {
+    if run_audio_inner(
+        &source,
+        sink.as_deref(),
+        rate,
+        frames,
+        &shared,
+        logger,
+        ready_tx,
+    )
+    .is_err()
+    {
         shared.running.store(false, Ordering::SeqCst);
         shared.clear_indicators();
     }
@@ -343,6 +383,7 @@ fn run_audio_inner(
     rate: u32,
     frames: u32,
     shared: &Arc<SharedRxAudio>,
+    logger: Option<RxEventLogger>,
     ready_tx: mpsc::Sender<Result<(), String>>,
 ) -> Result<(), String> {
     let spec = Spec {
@@ -425,10 +466,14 @@ fn run_audio_inner(
         Ordering::Relaxed,
     );
 
+    let init_params = shared.snapshot_params();
     let bridge = Rc::new(RefCell::new(BridgeState {
         play: Rc::clone(&play_stream),
         squelch,
         shared: Arc::clone(shared),
+        logger,
+        last_param_key: LoggedParamKey::from_params(&init_params),
+        edges: Vec::with_capacity(16),
         samples: Vec::with_capacity(frames as usize * 2),
         out_bytes: Vec::with_capacity(chunk_bytes as usize * 2),
     }));
@@ -465,12 +510,32 @@ fn run_audio_inner(
                                 ref play,
                                 ref mut squelch,
                                 ref shared,
+                                ref logger,
+                                ref mut last_param_key,
+                                ref mut edges,
                                 ref mut samples,
                                 ref mut out_bytes,
                             } = *st;
 
                             let params = shared.snapshot_params();
-                            let meters = squelch.process(samples, &params);
+                            if let Some(ref log) = logger {
+                                let key = LoggedParamKey::from_params(&params);
+                                if key != *last_param_key {
+                                    *last_param_key = key;
+                                    log.log_params(squelch.sample_cursor(), params);
+                                }
+                            }
+                            edges.clear();
+                            let meters = if logger.is_some() {
+                                squelch.process_with_edges(samples, &params, Some(edges))
+                            } else {
+                                squelch.process(samples, &params)
+                            };
+                            if let Some(ref log) = logger {
+                                for &edge in edges.iter() {
+                                    log.log_edge(edge);
+                                }
+                            }
 
                             shared.purity_x10.store(
                                 (meters.purity_pct * 10.0).round() as u32,

@@ -12,7 +12,8 @@ Pure-Rust CW keyer, RX CW Squelch, hardware LED/charger controller, and Yaesu FT
     - Real-time paddle input (`keyer-lib` two-stage debouncer + Ultimatic / Iambic-B / Iambic-A / Straight).
     - Downstream `GP14` active-LOW PWM afterglow CW signal LED (follows no-hang threshold hit, independent of `o`).
     - Downstream `GP4` active-LOW TX / charger control (`LOW` during radio TX, `HIGH` with internal pull-up on RX / disconnect).
-  - **Low-latency PC sidetone (`cpal`)**: driven directly from the TCP reader and paddle threads with live volume control and `Ctrl+B` Radio TX on/off (beep-only practice mode).
+  - **Low-latency PC sidetone (`cpal`)**: 14 built-in synthesis styles (`Pure`, `Crisp`, `Warm`, `Buzzer`, `8-Bit`, `Chiptune`, `Organ`, `Bell`, `Pluck`, `Clicky`, `Spark`, `Sonar`, `Flute`, `Laser`), cycled live with `Tab` / `Shift+Tab`, driven directly from the TCP reader and paddle threads with live volume control and `Ctrl+B` Radio TX on/off (beep-only practice mode).
+  - **Sample-accurate RX threshold event log (`.jsonl`)**: records every instantaneous (no-hang) threshold `on`/`off` transition with hardware sample-clock timing, purity/pitch/level stats, rig frequency/mode, and local TX intervals for offline CW decoding (default `~/.local/share/ft710-ctl/logs/rx-YYYY-MM-DD.jsonl`, `--rx-log`, `--no-rx-log`).
   - **Collapsible Keyboard Keyer**: hidden by default so RX squelch keys work immediately; press **`Ctrl+K`** anytime to show/hide live keyboard keying.
 
 ## Quick Start
@@ -44,14 +45,14 @@ cargo build --release
 | `↑` / `↓` (`PgUp` / `PgDn`) | Adjust paddle & keyboard WPM (`±1` / `±5` WPM) |
 | `←` / `→` (`Shift+←/→`) | Adjust PC sidetone volume (`±5%` / `±10%`) |
 | `Shift+↑` / `Shift+↓` | Adjust paddle break-in delay (`±100` ms, default `500` ms) |
-| `Tab` | Switch RX squelch mode (`Purity ±60Hz` / `Narrow 1-bin` / `Level dBFS`) |
+| `Tab` / `Shift+Tab` | Cycle PC sidetone synthesis style (14 styles: `Pure`, `Crisp`, `Warm`, `Buzzer`, `8-Bit`, `Chip`, `Organ`, `Bell`, `Pluck`, `Clicky`, `Spark`, `Sonar`, `Flute`, `Laser`) |
 | `Ctrl+K` | Toggle Keyboard Keyer panel visibility (default: hidden) |
 | `Ctrl+B` | Toggle Radio TX on/off (when off: beep-only local practice for both paddle & keyboard) |
 | `Ctrl+M` | Mute / unmute PC sidetone |
 | `Ctrl+R` | Swap dit / dah paddles |
 | `Ctrl+L` | Clear sent / decoded history |
 | `Ctrl+Q` | Quit |
-| Mouse drag / click / scroll | Drag Threshold / RX Vol / Hang sliders; click `Floor`, `SOUND/MUTED`, `DOT`, `BYPASS`, `Mode`, `TX/BEEP` |
+| Mouse drag / click / scroll | Drag Threshold / RX Vol / Hang sliders; click `Floor`, `SOUND/MUTED`, `DOT`, `BYPASS`, `Mode`, `TX/BEEP`, `CHG`, `Tone` (left/right click cycles style) |
 
 ### When Keyboard Keyer is Hidden (Default — RX Squelch keys)
 
@@ -64,6 +65,7 @@ cargo build --release
 | `Space` | Toggle bypass (raw pass-through; hides red dot & turns off Pico LED) |
 | `m` | Toggle RX master audio mute (detection, red dot, and Pico LED stay active) |
 | `o` | Toggle Wayland top-right red dot overlay (does not affect Pico hardware LED) |
+| `c` | Toggle Pico charger mode between `AUTO` (follow radio TX) and `ON` (forced continuously charging) |
 | `q` / `Esc` / `Ctrl+C` | Quit (`Ctrl+D` is ignored while keyboard keyer is hidden) |
 
 ### When Keyboard Keyer is Visible (`Ctrl+K`)
@@ -79,3 +81,4 @@ cargo build --release
 
 - [API.md](./API.md) — `server` TCP protocol specification.
 - [PICO_PROTOCOL.md](./PICO_PROTOCOL.md) — Pico USB CDC single-byte protocol & RP2040 pinout (`GP2`/`GP3` paddles, `GP4` active-LOW TX/charger, `GP14` active-LOW PWM afterglow LED).
+- [RX_LOG_FORMAT.md](./RX_LOG_FORMAT.md) — NDJSON (`.jsonl`) instantaneous RX threshold event log specification & offline CW decoding example.

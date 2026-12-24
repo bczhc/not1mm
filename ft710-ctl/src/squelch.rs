@@ -37,8 +37,11 @@ const CENTER_BIN: usize = 2;
 
 /// 2-pole LPF cutoff (Hz) per quadrature bin (~50 Hz effective bin bandwidth).
 const DETECTOR_LPF_HZ: f32 = 25.0;
-/// Power integration window (seconds) for stable noise rejection.
+/// Power integration window (seconds) for stable noise rejection on the audio squelch gate.
 const POWER_AVG_SEC: f32 = 0.030; // 30 ms
+/// Fast power integration window (seconds) for instantaneous CW dit/dah edge tracking
+/// (no-hang red dot, Pico LED, and event log).
+const FAST_POWER_AVG_SEC: f32 = 0.006; // 6 ms
 
 /// Below -70 dBFS total power, treat audio as digital silence (purity = 0%).
 const SILENCE_POWER_FLOOR: f32 = 1e-7;
@@ -52,6 +55,10 @@ const GAIN_SMOOTH_SEC: f32 = 0.010; // 10 ms
 /// Hysteresis below threshold for holding an already-open gate.
 const PURITY_HYSTERESIS_PCT: f32 = 5.0;
 const LEVEL_HYSTERESIS_DB: f32 = 1.5;
+
+/// Small anti-chatter hysteresis for the instantaneous (no-hang) threshold detector & event log.
+const INSTANT_PURITY_HYSTERESIS_PCT: f32 = 2.0;
+const INSTANT_LEVEL_HYSTERESIS_DB: f32 = 0.5;
 
 /// Linear gain when closed in soft-dim mode (-20 dB).
 const SOFT_DIM_GAIN: f32 = 0.1;
@@ -148,6 +155,39 @@ pub struct SquelchMeters {
     pub threshold_hit: bool,
 }
 
+/// Sample-accurate instantaneous threshold transition (ignoring hang time), emitted by
+/// [`CwSquelch::process_with_edges`] for offline CW event logging and decoding.
+#[derive(Debug, Clone, Copy)]
+pub enum ThresholdEdge {
+    /// Instantaneous detector crossed above threshold (`on` edge).
+    On {
+        /// Monotonic audio-clock sample index at this rising edge.
+        sample: u64,
+        /// Spectral purity (%) at the rising edge.
+        purity_pct: f32,
+        /// Strongest bin frequency (Hz) at the rising edge.
+        peak_freq_hz: f32,
+        /// Total input RMS level (dBFS) at the rising edge.
+        level_db: f32,
+    },
+    /// Instantaneous detector dropped below threshold (`off` edge), with summary stats
+    /// aggregated over the entire ON pulse.
+    Off {
+        /// Monotonic audio-clock sample index at this falling edge.
+        sample: u64,
+        /// Sample index of the matching `On` edge.
+        on_sample: u64,
+        /// Maximum spectral purity (%) observed during this pulse.
+        peak_purity_pct: f32,
+        /// Mean spectral purity (%) across all samples of this pulse.
+        avg_purity_pct: f32,
+        /// Strongest bin frequency (Hz) at the peak-purity sample of this pulse.
+        peak_freq_hz: f32,
+        /// Maximum total input RMS level (dBFS) observed during this pulse.
+        peak_level_db: f32,
+    },
+}
+
 #[derive(Default)]
 struct QuadBin {
     phase: f32,
@@ -156,6 +196,7 @@ struct QuadBin {
     q1: f32,
     q2: f32,
     power_avg: f32,
+    fast_power_avg: f32,
 }
 
 /// Stateful AGC-invariant CW squelch processor with group-delay lookahead.
@@ -163,6 +204,7 @@ pub struct CwSquelch {
     sample_rate: f32,
     lpf_alpha: f32,
     avg_alpha: f32,
+    fast_avg_alpha: f32,
     attack_step: f32,
     release_step: f32,
     gain_alpha: f32,
@@ -171,6 +213,7 @@ pub struct CwSquelch {
     total_p1: f32,
     total_p2: f32,
     total_power_avg: f32,
+    fast_total_power_avg: f32,
 
     // Lookahead circular buffer matching the 2-pole LPF group delay (~12.7 ms)
     delay_buf: Vec<f32>,
@@ -182,6 +225,16 @@ pub struct CwSquelch {
     gate_gain: f32,
     smoothed_output_gain: f32,
     meter_purity: f32,
+
+    // Sample-accurate instantaneous (no-hang) pulse tracker for event logging
+    sample_cursor: u64,
+    instant_active: bool,
+    pulse_on_sample: u64,
+    pulse_samples: u64,
+    pulse_purity_sum: f64,
+    pulse_peak_purity: f32,
+    pulse_peak_freq_hz: f32,
+    pulse_peak_level_db: f32,
 }
 
 impl CwSquelch {
@@ -189,6 +242,7 @@ impl CwSquelch {
         let sr = sample_rate.max(8_000) as f32;
         let lpf_alpha = 1.0 - (-TAU * DETECTOR_LPF_HZ / sr).exp();
         let avg_alpha = 1.0 - (-1.0 / (sr * POWER_AVG_SEC)).exp();
+        let fast_avg_alpha = 1.0 - (-1.0 / (sr * FAST_POWER_AVG_SEC)).exp();
         let attack_step = 1.0 / (sr * ATTACK_SEC).max(1.0);
         let release_step = 1.0 / (sr * RELEASE_SEC).max(1.0);
         let gain_alpha = 1.0 - (-1.0 / (sr * GAIN_SMOOTH_SEC)).exp();
@@ -201,6 +255,7 @@ impl CwSquelch {
             sample_rate: sr,
             lpf_alpha,
             avg_alpha,
+            fast_avg_alpha,
             attack_step,
             release_step,
             gain_alpha,
@@ -208,6 +263,7 @@ impl CwSquelch {
             total_p1: 0.0,
             total_p2: 0.0,
             total_power_avg: 0.0,
+            fast_total_power_avg: 0.0,
             delay_buf: vec![0.0; delay_len],
             delay_pos: 0,
             warmup_samples,
@@ -216,7 +272,21 @@ impl CwSquelch {
             gate_gain: 0.0,
             smoothed_output_gain: 1.0,
             meter_purity: 0.0,
+
+            sample_cursor: 0,
+            instant_active: false,
+            pulse_on_sample: 0,
+            pulse_samples: 0,
+            pulse_purity_sum: 0.0,
+            pulse_peak_purity: 0.0,
+            pulse_peak_freq_hz: DEFAULT_CW_PITCH_HZ,
+            pulse_peak_level_db: -100.0,
         }
+    }
+
+    /// Monotonic count of audio samples processed so far (hardware audio clock).
+    pub fn sample_cursor(&self) -> u64 {
+        self.sample_cursor
     }
 
     /// Lookahead delay introduced by the squelch in milliseconds.
@@ -226,6 +296,17 @@ impl CwSquelch {
 
     /// Process a block of mono `f32` samples in place and return live meters.
     pub fn process(&mut self, samples: &mut [f32], params: &SquelchParams) -> SquelchMeters {
+        self.process_with_edges(samples, params, None)
+    }
+
+    /// Process a block of mono `f32` samples in place, optionally appending any instantaneous
+    /// (no-hang) threshold `On`/`Off` transitions with sample-accurate timestamps to `edges`.
+    pub fn process_with_edges(
+        &mut self,
+        samples: &mut [f32],
+        params: &SquelchParams,
+        mut edges: Option<&mut Vec<ThresholdEdge>>,
+    ) -> SquelchMeters {
         let center = params.pitch_hz.clamp(MIN_CW_PITCH_HZ, MAX_CW_PITCH_HZ);
         let mut phase_incs = [0.0f32; 5];
         for (idx, off) in BIN_OFFSETS_HZ.iter().enumerate() {
@@ -241,6 +322,8 @@ impl CwSquelch {
         let mut last_threshold_hit = false;
 
         for s in samples.iter_mut() {
+            let cur_sample = self.sample_cursor;
+            self.sample_cursor = self.sample_cursor.wrapping_add(1);
             let x = *s;
 
             // Pull group-delay-aligned sample from lookahead buffer & push current sample.
@@ -258,10 +341,14 @@ impl CwSquelch {
             self.total_p1 += self.lpf_alpha * (p_raw - self.total_p1);
             self.total_p2 += self.lpf_alpha * (self.total_p1 - self.total_p2);
             self.total_power_avg += self.avg_alpha * (self.total_p2 - self.total_power_avg);
+            self.fast_total_power_avg +=
+                self.fast_avg_alpha * (self.total_p2 - self.fast_total_power_avg);
 
             // 2. Update 5 quadrature bins around `center`
             let mut max_bin_power = 0.0f32;
             let mut peak_bin = CENTER_BIN;
+            let mut fast_max_bin_power = 0.0f32;
+            let mut fast_peak_bin = CENTER_BIN;
 
             for (idx, bin) in self.bins.iter_mut().enumerate() {
                 let (sin_p, cos_p) = bin.phase.sin_cos();
@@ -279,10 +366,15 @@ impl CwSquelch {
 
                 let bp = 0.5 * (bin.i2 * bin.i2 + bin.q2 * bin.q2);
                 bin.power_avg += self.avg_alpha * (bp - bin.power_avg);
+                bin.fast_power_avg += self.fast_avg_alpha * (bp - bin.fast_power_avg);
 
                 if bin.power_avg > max_bin_power {
                     max_bin_power = bin.power_avg;
                     peak_bin = idx;
+                }
+                if bin.fast_power_avg > fast_max_bin_power {
+                    fast_max_bin_power = bin.fast_power_avg;
+                    fast_peak_bin = idx;
                 }
             }
 
@@ -290,11 +382,20 @@ impl CwSquelch {
                 SquelchMode::Narrow => self.bins[CENTER_BIN].power_avg,
                 _ => max_bin_power,
             };
+            let fast_selected_power = match params.mode {
+                SquelchMode::Narrow => self.bins[CENTER_BIN].fast_power_avg,
+                _ => fast_max_bin_power,
+            };
 
             let purity_pct = if self.total_power_avg < SILENCE_POWER_FLOOR {
                 0.0
             } else {
                 (selected_power / self.total_power_avg).clamp(0.0, 1.0) * 100.0
+            };
+            let fast_purity_pct = if self.fast_total_power_avg < SILENCE_POWER_FLOOR {
+                0.0
+            } else {
+                (fast_selected_power / self.fast_total_power_avg).clamp(0.0, 1.0) * 100.0
             };
             last_purity = purity_pct;
             last_peak_bin = if params.mode == SquelchMode::Narrow {
@@ -302,6 +403,12 @@ impl CwSquelch {
             } else {
                 peak_bin
             };
+            let fast_peak_freq_hz = center
+                + BIN_OFFSETS_HZ[if params.mode == SquelchMode::Narrow {
+                    CENTER_BIN
+                } else {
+                    fast_peak_bin
+                }];
 
             self.smoothed_output_gain +=
                 self.gain_alpha * (params.output_gain - self.smoothed_output_gain);
@@ -313,6 +420,9 @@ impl CwSquelch {
                     self.warmup_samples -= 1;
                 }
                 last_threshold_hit = false;
+                if self.instant_active {
+                    self.finish_instant_pulse(cur_sample, edges.as_deref_mut());
+                }
                 *s = if params.bypass && !params.mute {
                     (x_delayed * self.smoothed_output_gain).clamp(-1.0, 1.0)
                 } else {
@@ -323,12 +433,69 @@ impl CwSquelch {
 
             // 3. Gate decision with hysteresis + hang timer
             let level_db = power_to_dbfs(self.total_power_avg);
-            last_threshold_hit = match params.mode {
-                SquelchMode::Purity | SquelchMode::Narrow => {
-                    purity_pct >= params.purity_threshold_pct
+            let fast_level_db = power_to_dbfs(self.fast_total_power_avg);
+            // Instantaneous (no-hang) pulse tracker:
+            // - Uses slow 30 ms `purity_pct` to qualify initial opening when gate is closed
+            //   (preserving full noise immunity).
+            // - Uses fast 6 ms `fast_purity_pct` for crisp element release and re-triggering
+            //   while a transmission is active, so consecutive dits/dahs at 20-35+ WPM separate
+            //   cleanly even at high SNR.
+            let instant_now = if params.bypass {
+                false
+            } else {
+                match params.mode {
+                    SquelchMode::Purity | SquelchMode::Narrow => {
+                        let th = params.purity_threshold_pct;
+                        if self.instant_active {
+                            fast_purity_pct >= th - INSTANT_PURITY_HYSTERESIS_PCT
+                        } else if self.gate_open {
+                            fast_purity_pct >= th
+                        } else {
+                            purity_pct >= th && fast_purity_pct >= th
+                        }
+                    }
+                    SquelchMode::Level => {
+                        let th = params.level_threshold_db;
+                        if self.instant_active {
+                            fast_level_db >= th - INSTANT_LEVEL_HYSTERESIS_DB
+                        } else if self.gate_open {
+                            fast_level_db >= th
+                        } else {
+                            level_db >= th && fast_level_db >= th
+                        }
+                    }
                 }
-                SquelchMode::Level => level_db >= params.level_threshold_db,
             };
+            if instant_now && !self.instant_active {
+                self.instant_active = true;
+                self.pulse_on_sample = cur_sample;
+                self.pulse_samples = 1;
+                self.pulse_purity_sum = fast_purity_pct as f64;
+                self.pulse_peak_purity = fast_purity_pct;
+                self.pulse_peak_freq_hz = fast_peak_freq_hz;
+                self.pulse_peak_level_db = fast_level_db;
+                if let Some(ref mut out) = edges {
+                    out.push(ThresholdEdge::On {
+                        sample: cur_sample,
+                        purity_pct: fast_purity_pct,
+                        peak_freq_hz: fast_peak_freq_hz,
+                        level_db: fast_level_db,
+                    });
+                }
+            } else if instant_now && self.instant_active {
+                self.pulse_samples += 1;
+                self.pulse_purity_sum += fast_purity_pct as f64;
+                if fast_purity_pct > self.pulse_peak_purity {
+                    self.pulse_peak_purity = fast_purity_pct;
+                    self.pulse_peak_freq_hz = fast_peak_freq_hz;
+                }
+                if fast_level_db > self.pulse_peak_level_db {
+                    self.pulse_peak_level_db = fast_level_db;
+                }
+            } else if !instant_now && self.instant_active {
+                self.finish_instant_pulse(cur_sample, edges.as_deref_mut());
+            }
+            last_threshold_hit = self.instant_active;
             let trigger = match params.mode {
                 SquelchMode::Purity | SquelchMode::Narrow => {
                     let th = params.purity_threshold_pct;
@@ -392,6 +559,29 @@ impl CwSquelch {
             gate_gain: self.gate_gain,
             gate_open: self.gate_open,
             threshold_hit: last_threshold_hit,
+        }
+    }
+
+    fn finish_instant_pulse(
+        &mut self,
+        off_sample: u64,
+        edges: Option<&mut Vec<ThresholdEdge>>,
+    ) {
+        self.instant_active = false;
+        let avg_purity = if self.pulse_samples > 0 {
+            (self.pulse_purity_sum / self.pulse_samples as f64) as f32
+        } else {
+            self.pulse_peak_purity
+        };
+        if let Some(out) = edges {
+            out.push(ThresholdEdge::Off {
+                sample: off_sample,
+                on_sample: self.pulse_on_sample,
+                peak_purity_pct: self.pulse_peak_purity,
+                avg_purity_pct: avg_purity,
+                peak_freq_hz: self.pulse_peak_freq_hz,
+                peak_level_db: self.pulse_peak_level_db,
+            });
         }
     }
 }
@@ -703,5 +893,80 @@ mod tests {
             }
         }
         assert!(detected, "detection must still work while muted");
+    }
+
+    #[test]
+    fn instantaneous_edges_capture_dit_and_dah_ignoring_hang() {
+        let sr = 48_000;
+        let mut sq = CwSquelch::new(sr);
+        let params = SquelchParams {
+            mode: SquelchMode::Purity,
+            pitch_hz: 700.0,
+            purity_threshold_pct: 45.0,
+            hang_ms: 500, // huge hang must NOT stretch instantaneous Off edges
+            ..Default::default()
+        };
+
+        let mut seed = 42u64;
+        let mut n_phase = 0.0f32;
+        let mut i_lp = 0.0f32;
+        let mut q_lp = 0.0f32;
+        let mut tone_phase = 0.0f32;
+        let mut buf = [0.0f32; 128];
+        let mut edges = Vec::new();
+
+        // 200 ms noise warmup -> 60 ms dit -> 60 ms gap -> 180 ms dah -> 100 ms noise
+        let schedule: &[(bool, usize)] = &[
+            (false, 75),
+            (true, 23),  // ~61 ms dit
+            (false, 23), // ~61 ms gap
+            (true, 68),  // ~181 ms dah
+            (false, 40), // ~106 ms tail
+        ];
+
+        for &(tone_on, blocks) in schedule {
+            for _ in 0..blocks {
+                fill_bandlimited_cw_noise(
+                    &mut buf,
+                    &mut seed,
+                    sr as f32,
+                    &mut n_phase,
+                    &mut i_lp,
+                    &mut q_lp,
+                    1.2,
+                );
+                if tone_on {
+                    add_sine(&mut buf, sr as f32, 700.0, 0.45, &mut tone_phase);
+                }
+                sq.process_with_edges(&mut buf, &params, Some(&mut edges));
+            }
+        }
+
+        // Expect exactly 2 pulses: On, Off (dit), On, Off (dah)
+        let mut pulses_ms = Vec::new();
+        for e in &edges {
+            if let ThresholdEdge::Off {
+                sample,
+                on_sample,
+                peak_purity_pct,
+                ..
+            } = *e
+            {
+                let dur_ms = (sample - on_sample) as f64 * 1000.0 / sr as f64;
+                assert!(peak_purity_pct > 65.0);
+                pulses_ms.push(dur_ms);
+            }
+        }
+        assert_eq!(pulses_ms.len(), 2, "expected 2 pulses, got {:?}", edges);
+        assert!(
+            pulses_ms[0] > 40.0 && pulses_ms[0] < 90.0,
+            "dit duration unexpected: {:.1} ms",
+            pulses_ms[0]
+        );
+        assert!(
+            pulses_ms[1] > 140.0 && pulses_ms[1] < 220.0,
+            "dah duration unexpected: {:.1} ms",
+            pulses_ms[1]
+        );
     }
 }

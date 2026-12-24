@@ -63,15 +63,27 @@ impl PicoOutputReceiver {
     }
 }
 
-/// Lock-free, cloneable handle for driving downstream Pico outputs:
+struct ChargerState {
+    tx_on: bool,
+    force_on: bool,
+    effective: bool,
+}
+
+/// Lock-free (for reads & LED), cloneable handle for driving downstream Pico outputs:
 /// - `GP14` (`PWM_SLICE7` Ch A, active-LOW): CW signal LED (`0x10` off/HIGH / `0x11` on/LOW)
-/// - `GP4` (output + pull-up, active-LOW): TX / charger control (`0x20` off/HIGH on RX / `0x21` on/LOW on TX)
+/// - `GP4` (output + pull-up, active-LOW): TX / charger control (`0x20` off/HIGH / `0x21` on/LOW)
+///
+/// Charger output supports two modes:
+/// - **AUTO** (`force_on = false`, default): follows radio TX state (`!tx`).
+/// - **ON** (`force_on = true`): forced continuously ON regardless of TX/RX or server disconnect.
 ///
 /// Safe to call directly from real-time audio callbacks and TCP reader threads.
 #[derive(Clone)]
 pub struct PicoOutputControl {
     led_on: Arc<AtomicBool>,
     charger_on: Arc<AtomicBool>,
+    charger_force_on: Arc<AtomicBool>,
+    charger_state: Arc<Mutex<ChargerState>>,
     out_tx: Sender<Option<u8>>,
 }
 
@@ -81,9 +93,17 @@ impl PicoOutputControl {
         let (out_tx, out_rx) = mpsc::channel();
         let led_on = Arc::new(AtomicBool::new(false));
         let charger_on = Arc::new(AtomicBool::new(false));
+        let charger_force_on = Arc::new(AtomicBool::new(false));
+        let charger_state = Arc::new(Mutex::new(ChargerState {
+            tx_on: false,
+            force_on: false,
+            effective: false,
+        }));
         let ctrl = Self {
             led_on: Arc::clone(&led_on),
             charger_on: Arc::clone(&charger_on),
+            charger_force_on,
+            charger_state,
             out_tx,
         };
         let rx = PicoOutputReceiver {
@@ -92,6 +112,19 @@ impl PicoOutputControl {
             out_rx,
         };
         (ctrl, rx)
+    }
+
+    fn sync_charger_locked(&self, st: &mut ChargerState) {
+        let effective = st.tx_on || st.force_on;
+        if st.effective != effective {
+            st.effective = effective;
+            self.charger_on.store(effective, Ordering::Release);
+            let _ = self.out_tx.send(Some(if effective {
+                CMD_CHARGER_ON
+            } else {
+                CMD_CHARGER_OFF
+            }));
+        }
     }
 
     /// Update the Pico CW signal LED target (`GP14` active-LOW PWM).
@@ -104,16 +137,32 @@ impl PicoOutputControl {
         }
     }
 
-    /// Update the Pico TX / charger control pin (`GP4`: LOW on TX, HIGH on RX).
+    /// Update the radio TX state for AUTO charger control (`GP4`: LOW on TX, HIGH on RX).
+    /// When forced ON mode is active, `GP4` remains ON regardless of `tx_on`.
     #[inline]
-    pub fn set_charger(&self, on: bool) {
-        if self.charger_on.swap(on, Ordering::AcqRel) != on {
-            let _ = self.out_tx.send(Some(if on {
-                CMD_CHARGER_ON
-            } else {
-                CMD_CHARGER_OFF
-            }));
-        }
+    pub fn set_charger(&self, tx_on: bool) {
+        let mut st = self.charger_state.lock().unwrap();
+        st.tx_on = tx_on;
+        self.sync_charger_locked(&mut st);
+    }
+
+    /// Toggle charger mode between AUTO (follow TX) and forced ON (always charging).
+    /// Returns `true` if forced ON mode is now active.
+    pub fn toggle_charger_force_on(&self) -> bool {
+        let mut st = self.charger_state.lock().unwrap();
+        st.force_on = !st.force_on;
+        let next = st.force_on;
+        self.charger_force_on.store(next, Ordering::Release);
+        self.sync_charger_locked(&mut st);
+        next
+    }
+
+    /// Explicitly enable or disable forced ON charger mode.
+    pub fn set_charger_force_on(&self, force_on: bool) {
+        let mut st = self.charger_state.lock().unwrap();
+        st.force_on = force_on;
+        self.charger_force_on.store(force_on, Ordering::Release);
+        self.sync_charger_locked(&mut st);
     }
 
     /// Current cached LED state.
@@ -121,17 +170,29 @@ impl PicoOutputControl {
         self.led_on.load(Ordering::Relaxed)
     }
 
-    /// Current cached charger state.
+    /// Current effective charger output state (ON either due to TX or forced ON).
     pub fn is_charger_on(&self) -> bool {
         self.charger_on.load(Ordering::Relaxed)
+    }
+
+    /// Whether manual forced ON charger mode is active (vs AUTO follow-TX).
+    pub fn is_charger_force_on(&self) -> bool {
+        self.charger_force_on.load(Ordering::Relaxed)
     }
 
     /// Force both outputs OFF and ask the writer thread to flush and exit.
     pub fn shutdown(&self) {
         self.led_on.store(false, Ordering::Release);
-        self.charger_on.store(false, Ordering::Release);
         let _ = self.out_tx.send(Some(CMD_LED_OFF));
-        let _ = self.out_tx.send(Some(CMD_CHARGER_OFF));
+        {
+            let mut st = self.charger_state.lock().unwrap();
+            st.tx_on = false;
+            st.force_on = false;
+            st.effective = false;
+            self.charger_force_on.store(false, Ordering::Release);
+            self.charger_on.store(false, Ordering::Release);
+            let _ = self.out_tx.send(Some(CMD_CHARGER_OFF));
+        }
         let _ = self.out_tx.send(None);
     }
 }
@@ -712,5 +773,50 @@ mod tests {
         assert_eq!(rx.out_rx.try_recv().ok(), Some(Some(CMD_LED_OFF)));
         assert_eq!(rx.out_rx.try_recv().ok(), Some(Some(CMD_CHARGER_OFF)));
         assert_eq!(rx.out_rx.try_recv().ok(), Some(None));
+    }
+
+    #[test]
+    fn charger_force_on_overrides_tx_and_restores_auto() {
+        let (ctrl, rx) = PicoOutputControl::channel();
+        assert!(!ctrl.is_charger_force_on());
+        assert!(!ctrl.is_charger_on());
+
+        // Toggle into forced ON while RX: immediately turns charger ON.
+        assert!(ctrl.toggle_charger_force_on());
+        assert!(ctrl.is_charger_force_on());
+        assert!(ctrl.is_charger_on());
+        assert_eq!(rx.snapshot_bytes(), [CMD_LED_OFF, CMD_CHARGER_ON]);
+        assert_eq!(rx.out_rx.try_recv().ok(), Some(Some(CMD_CHARGER_ON)));
+
+        // TX on/off transitions during forced ON do not emit redundant bytes or drop charger.
+        ctrl.set_charger(true);
+        ctrl.set_charger(false);
+        assert!(ctrl.is_charger_on());
+        assert!(rx.out_rx.try_recv().is_err());
+
+        // Returning to AUTO while RX immediately turns charger OFF.
+        assert!(!ctrl.toggle_charger_force_on());
+        assert!(!ctrl.is_charger_force_on());
+        assert!(!ctrl.is_charger_on());
+        assert_eq!(rx.out_rx.try_recv().ok(), Some(Some(CMD_CHARGER_OFF)));
+
+        // Returning to AUTO while TX is active keeps charger ON until TX ends.
+        assert!(ctrl.toggle_charger_force_on());
+        assert_eq!(rx.out_rx.try_recv().ok(), Some(Some(CMD_CHARGER_ON)));
+        ctrl.set_charger(true);
+        assert!(!ctrl.toggle_charger_force_on());
+        assert!(ctrl.is_charger_on());
+        assert!(rx.out_rx.try_recv().is_err());
+
+        ctrl.set_charger(false);
+        assert!(!ctrl.is_charger_on());
+        assert_eq!(rx.out_rx.try_recv().ok(), Some(Some(CMD_CHARGER_OFF)));
+
+        // Shutdown clears forced ON state and turns charger OFF.
+        ctrl.set_charger_force_on(true);
+        assert_eq!(rx.out_rx.try_recv().ok(), Some(Some(CMD_CHARGER_ON)));
+        ctrl.shutdown();
+        assert!(!ctrl.is_charger_force_on());
+        assert!(!ctrl.is_charger_on());
     }
 }

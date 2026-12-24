@@ -9,6 +9,7 @@
 //! - Collapsible live keyboard Morse keyer (hidden by default, toggled anytime via `Ctrl+K`)
 
 use std::io::{self, Stdout};
+use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -31,7 +32,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use ratatui::{Frame, Terminal};
 
-use ft710_ctl::audio::{Sidetone, SidetoneControl, DEFAULT_TONE_HZ, DEFAULT_VOLUME};
+use ft710_ctl::audio::{Sidetone, SidetoneControl, SidetoneStyle, DEFAULT_TONE_HZ, DEFAULT_VOLUME};
 use ft710_ctl::client::{ClientNotice, ServerClient};
 use ft710_ctl::keyer::KeyerEngine;
 use ft710_ctl::morse::normalize_char;
@@ -47,10 +48,12 @@ use ft710_ctl::protocol::{
 use ft710_ctl::rx_audio::{
     RxAudioConfig, RxAudioHandle, SharedRxAudio, DEFAULT_RX_SOURCE, MAX_VOL_SLIDER_PCT,
 };
+use ft710_ctl::rx_log::RxEventLogger;
 use ft710_ctl::squelch::{
-    SquelchMode, DEFAULT_CW_PITCH_HZ, DEFAULT_HANG_MS, MAX_CW_PITCH_HZ, MAX_HANG_MS,
-    MAX_LEVEL_THRESHOLD_DB, MAX_PURITY_THRESHOLD_PCT, MIN_CW_PITCH_HZ, MIN_HANG_MS,
-    MIN_LEVEL_THRESHOLD_DB, MIN_PURITY_THRESHOLD_PCT,
+    SquelchMode, SquelchParams, DEFAULT_CW_PITCH_HZ, DEFAULT_HANG_MS, DEFAULT_LEVEL_THRESHOLD_DB,
+    DEFAULT_PURITY_THRESHOLD_PCT, MAX_CW_PITCH_HZ, MAX_HANG_MS, MAX_LEVEL_THRESHOLD_DB,
+    MAX_PURITY_THRESHOLD_PCT, MIN_CW_PITCH_HZ, MIN_HANG_MS, MIN_LEVEL_THRESHOLD_DB,
+    MIN_PURITY_THRESHOLD_PCT,
 };
 
 const MAX_SENT_HISTORY: usize = 4096;
@@ -93,6 +96,10 @@ struct Cli {
     /// PC sidetone frequency in Hz
     #[arg(long, default_value_t = DEFAULT_TONE_HZ)]
     tone: u32,
+
+    /// Initial PC sidetone synthesis style (pure, crisp, warm, buzzer, 8bit, chiptune, organ, bell, pluck, clicky, spark, submarine, flute, laser)
+    #[arg(long, default_value = "pure")]
+    tone_style: String,
 
     /// PC sidetone volume (0.0 ..= 1.0)
     #[arg(long, default_value_t = DEFAULT_VOLUME)]
@@ -178,6 +185,14 @@ struct Cli {
     /// Wayland overlay red dot margin from top-right screen edge in logical pixels
     #[arg(long, default_value_t = DEFAULT_DOT_MARGIN_PX)]
     dot_margin: i32,
+
+    /// Path to JSONL log file for instantaneous RX threshold events (default: ~/.local/share/ft710-ctl/logs/rx-YYYY-MM-DD.jsonl)
+    #[arg(long)]
+    rx_log: Option<PathBuf>,
+
+    /// Disable instantaneous RX threshold event logging
+    #[arg(long)]
+    no_rx_log: bool,
 
     /// Run without TUI (plain console mode for RX squelch, overlay, Pico paddle/LED/charger)
     #[arg(long)]
@@ -394,6 +409,8 @@ struct App {
 
     // Clickable / draggable regions (recomputed every draw)
     tx_badge_area: Rect,
+    chg_badge_area: Rect,
+    tone_badge_area: Rect,
     rx_state_area: Rect,
     rx_mute_area: Rect,
     dot_area: Rect,
@@ -456,6 +473,8 @@ impl App {
             rx_error,
 
             tx_badge_area: Rect::default(),
+            chg_badge_area: Rect::default(),
+            tone_badge_area: Rect::default(),
             rx_state_area: Rect::default(),
             rx_mute_area: Rect::default(),
             dot_area: Rect::default(),
@@ -540,6 +559,7 @@ impl App {
         sidetone: &SidetoneControl,
         paddle: Option<&PaddleWorker>,
         local_keyer: &LocalPracticeKeyer,
+        rx_logger: Option<&RxEventLogger>,
     ) {
         match notice {
             ClientNotice::Connected => {
@@ -549,6 +569,11 @@ impl App {
             ClientNotice::Disconnected(err) => {
                 self.connected = false;
                 self.conn_error = Some(err);
+                if self.tx {
+                    if let Some(log) = rx_logger {
+                        log.log_tx(false);
+                    }
+                }
                 self.tx = false;
                 self.server_key = false;
                 sidetone.set_server_key(false);
@@ -561,7 +586,14 @@ impl App {
                         self.push_sent(ch);
                     }
                 }
-                ServerEvent::Tx(on) => self.tx = on,
+                ServerEvent::Tx(on) => {
+                    if self.tx != on {
+                        if let Some(log) = rx_logger {
+                            log.log_tx(on);
+                        }
+                    }
+                    self.tx = on;
+                }
                 ServerEvent::Key(on) => self.server_key = on,
                 ServerEvent::Wpm(wpm) => {
                     self.wpm = wpm;
@@ -574,8 +606,22 @@ impl App {
                     self.bk_delay_ms = ms;
                 }
             },
-            ClientNotice::RigFreq(freq) => self.rig_freq = freq,
-            ClientNotice::RigMode(mode) => self.rig_mode = mode,
+            ClientNotice::RigFreq(freq) => {
+                if self.rig_freq != freq {
+                    self.rig_freq = freq;
+                    if let Some(log) = rx_logger {
+                        log.log_rig(self.rig_freq.parse::<u64>().ok(), &self.rig_mode);
+                    }
+                }
+            }
+            ClientNotice::RigMode(mode) => {
+                if self.rig_mode != mode {
+                    self.rig_mode = mode;
+                    if let Some(log) = rx_logger {
+                        log.log_rig(self.rig_freq.parse::<u64>().ok(), &self.rig_mode);
+                    }
+                }
+            }
         }
     }
 
@@ -713,6 +759,30 @@ impl App {
         });
     }
 
+    fn cycle_sidetone_style(&mut self, sidetone: &SidetoneControl, forward: bool) {
+        let style = if forward {
+            sidetone.next_style()
+        } else {
+            sidetone.prev_style()
+        };
+        let idx = style as usize + 1;
+        let total = SidetoneStyle::ALL.len();
+        self.set_notice(format!(
+            "Tone [{idx}/{total}]: {} — {}",
+            style.label(),
+            style.description()
+        ));
+    }
+
+    fn toggle_charger_mode(&mut self, pico_out: &PicoOutputControl) {
+        let forced = pico_out.toggle_charger_force_on();
+        self.set_notice(if forced {
+            "Charger: ON (forced)"
+        } else {
+            "Charger: AUTO (TX)"
+        });
+    }
+
     // ── RX Audio adjustments ──────────────────────────────────────────────────
 
     fn adjust_rx_threshold(shared: &SharedRxAudio, coarse: bool, positive: bool) {
@@ -823,6 +893,7 @@ impl App {
         paddle: Option<&PaddleWorker>,
         local_keyer: &LocalPracticeKeyer,
         sidetone: &SidetoneControl,
+        pico_out: &PicoOutputControl,
         rx_shared: Option<&Arc<SharedRxAudio>>,
     ) {
         if key.kind != KeyEventKind::Press {
@@ -875,7 +946,24 @@ impl App {
             }
         }
 
-        // Unified arrows & Tab: ALWAYS control WPM, Sidetone Vol, BK-DELAY, and RX Squelch mode
+        // Unified Tab / Shift+Tab: ALWAYS cycle PC sidetone synthesis style regardless of KB visibility.
+        if !key.modifiers.contains(KeyModifiers::CONTROL)
+            && !key.modifiers.contains(KeyModifiers::ALT)
+        {
+            match key.code {
+                KeyCode::Tab => {
+                    self.cycle_sidetone_style(sidetone, !key.modifiers.contains(KeyModifiers::SHIFT));
+                    return;
+                }
+                KeyCode::BackTab => {
+                    self.cycle_sidetone_style(sidetone, false);
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        // Unified arrows: ALWAYS control WPM, Sidetone Vol, and BK-DELAY
         // regardless of keyboard keyer visibility!
         if key.modifiers.contains(KeyModifiers::SHIFT) {
             match key.code {
@@ -925,13 +1013,6 @@ impl App {
                     self.adjust_sidetone_volume(5, sidetone);
                     return;
                 }
-                KeyCode::Tab => {
-                    if let Some(shared) = rx_shared {
-                        let cur = SquelchMode::from_u8(shared.mode.load(Ordering::Relaxed));
-                        shared.mode.store(cur.next().to_u8(), Ordering::Relaxed);
-                    }
-                    return;
-                }
                 _ => {}
             }
         }
@@ -939,7 +1020,7 @@ impl App {
         if self.keyboard_visible {
             self.handle_key_keyboard_mode(key, client, paddle, local_keyer, sidetone);
         } else {
-            self.handle_key_rx_mode(key, rx_shared);
+            self.handle_key_rx_mode(key, pico_out, rx_shared);
         }
     }
 
@@ -1005,7 +1086,12 @@ impl App {
         }
     }
 
-    fn handle_key_rx_mode(&mut self, key: KeyEvent, rx_shared: Option<&Arc<SharedRxAudio>>) {
+    fn handle_key_rx_mode(
+        &mut self,
+        key: KeyEvent,
+        pico_out: &PicoOutputControl,
+        rx_shared: Option<&Arc<SharedRxAudio>>,
+    ) {
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
                 // Hidden keyboard mode: Ctrl+C quits; Ctrl+D is ignored.
@@ -1018,6 +1104,9 @@ impl App {
 
         match key.code {
             KeyCode::Char('q') | KeyCode::Esc => self.should_quit = true,
+            KeyCode::Char('c') if !key.modifiers.contains(KeyModifiers::ALT) => {
+                self.toggle_charger_mode(pico_out);
+            }
             _ => {
                 let Some(shared) = rx_shared else {
                     return;
@@ -1058,12 +1147,26 @@ impl App {
         paddle: Option<&PaddleWorker>,
         local_keyer: &LocalPracticeKeyer,
         sidetone: &SidetoneControl,
+        pico_out: &PicoOutputControl,
         rx_shared: Option<&Arc<SharedRxAudio>>,
     ) {
-        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
-            && Self::rect_contains(self.tx_badge_area, mouse.column, mouse.row)
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            if Self::rect_contains(self.tx_badge_area, mouse.column, mouse.row) {
+                self.toggle_radio_tx(client, paddle, local_keyer, sidetone);
+                return;
+            }
+            if Self::rect_contains(self.chg_badge_area, mouse.column, mouse.row) {
+                self.toggle_charger_mode(pico_out);
+                return;
+            }
+            if Self::rect_contains(self.tone_badge_area, mouse.column, mouse.row) {
+                self.cycle_sidetone_style(sidetone, true);
+                return;
+            }
+        } else if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Right))
+            && Self::rect_contains(self.tone_badge_area, mouse.column, mouse.row)
         {
-            self.toggle_radio_tx(client, paddle, local_keyer, sidetone);
+            self.cycle_sidetone_style(sidetone, false);
             return;
         }
 
@@ -1247,8 +1350,17 @@ fn draw(
         Span::styled(" KEY ○ ", Style::default().fg(Color::DarkGray))
     };
 
+    let chg_forced = pico_out.is_charger_force_on();
     let chg_on = pico_out.is_charger_on();
-    let chg_span = if chg_on {
+    let chg_span = if chg_forced {
+        Span::styled(
+            " CHG:ON ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else if chg_on {
         Span::styled(
             " CHG ● ",
             Style::default()
@@ -1272,6 +1384,7 @@ fn draw(
         Style::default().fg(Color::Blue),
     );
 
+    let tone_style_label = sidetone.style().label();
     let tone_span = if !app.sidetone_available {
         let label = match &app.sidetone_error {
             Some(e) if e == "disabled" => " Tone: OFF ".to_string(),
@@ -1281,12 +1394,12 @@ fn draw(
         Span::styled(label, Style::default().fg(Color::DarkGray))
     } else if sidetone.is_muted() {
         Span::styled(
-            format!(" Tone: {}% [MUTE] ", sidetone.volume_pct()),
+            format!(" Tone: {}% [{tone_style_label}] MUTE ", sidetone.volume_pct()),
             Style::default().fg(Color::Yellow),
         )
     } else {
         Span::styled(
-            format!(" Tone: {}% ({}Hz) ", sidetone.volume_pct(), sidetone.freq_hz()),
+            format!(" Tone: {}% [{tone_style_label}] ", sidetone.volume_pct()),
             Style::default().fg(Color::Green),
         )
     };
@@ -1309,6 +1422,30 @@ fn draw(
         x: hdr_x,
         y: hdr_y1,
         width: tx_span.width() as u16,
+        height: 1,
+    };
+    let chg_x = hdr_x
+        .saturating_add(tx_span.width() as u16)
+        .saturating_add(sep.width() as u16)
+        .saturating_add(key_span.width() as u16)
+        .saturating_add(sep.width() as u16);
+    app.chg_badge_area = Rect {
+        x: chg_x,
+        y: hdr_y1,
+        width: chg_span.width() as u16,
+        height: 1,
+    };
+    let tone_x = chg_x
+        .saturating_add(chg_span.width() as u16)
+        .saturating_add(sep.width() as u16)
+        .saturating_add(wpm_span.width() as u16)
+        .saturating_add(sep.width() as u16)
+        .saturating_add(bk_span.width() as u16)
+        .saturating_add(sep.width() as u16);
+    app.tone_badge_area = Rect {
+        x: tone_x,
+        y: hdr_y1,
+        width: tone_span.width() as u16,
         height: 1,
     };
 
@@ -2122,12 +2259,12 @@ fn draw_footer(f: &mut Frame, rect: Rect, app: &App) {
         ))
     } else if app.keyboard_visible {
         Line::from(Span::styled(
-            " ↑/↓ WPM │ ←/→ Tone │ S-↑/↓ BK │ Tab Mode │ Ctrl+B TX │ Ctrl+K Hide KB │ Ctrl+Q Quit",
+            " ↑/↓ WPM │ ←/→ Tone │ S-↑/↓ BK │ Tab Style │ Ctrl+B TX │ Ctrl+K Hide KB │ Ctrl+Q Quit",
             Style::default().fg(Color::DarkGray),
         ))
     } else {
         Line::from(Span::styled(
-            " ↑/↓ WPM │ ←/→ Tone │ S-↑/↓ BK │ Space Byp │ m Mute │ o Dot │ +/- Vol │ [/] Thr │ ,/. Hang │ Ctrl+B TX │ Ctrl+K KB │ Ctrl+Q Quit",
+            " ↑/↓ WPM │ ←/→ Tone │ S-↑/↓ BK │ Tab Style │ Space Byp │ m Mute │ o Dot │ c Chg │ [/] Thr │ ,/. Hang │ Ctrl+K KB │ Ctrl+Q Quit",
             Style::default().fg(Color::DarkGray),
         ))
     };
@@ -2136,7 +2273,11 @@ fn draw_footer(f: &mut Frame, rect: Rect, app: &App) {
 
 // ── Headless mode ──────────────────────────────────────────────────────────────
 
-fn run_headless(cli: &Cli, rx_shared: Option<&Arc<SharedRxAudio>>) {
+fn run_headless(
+    cli: &Cli,
+    rx_shared: Option<&Arc<SharedRxAudio>>,
+    rx_logger: Option<&RxEventLogger>,
+) {
     let running = Arc::new(std::sync::atomic::AtomicBool::new(true));
     {
         let running = Arc::clone(&running);
@@ -2146,11 +2287,14 @@ fn run_headless(cli: &Cli, rx_shared: Option<&Arc<SharedRxAudio>>) {
     }
 
     println!(
-        "cw-tui (headless): server={}:{} rx_audio={} paddle={}",
+        "cw-tui (headless): server={}:{} rx_audio={} paddle={} rx_log={}",
         cli.addr,
         cli.port,
         if rx_shared.is_some() { "on" } else { "off" },
-        if cli.no_paddle { "off" } else { "auto" }
+        if cli.no_paddle { "off" } else { "auto" },
+        rx_logger
+            .map(|l| l.path().display().to_string())
+            .unwrap_or_else(|| "off".to_string()),
     );
 
     let mut last_stats = Instant::now();
@@ -2226,9 +2370,21 @@ fn main() -> io::Result<()> {
         }
     };
 
+    let tone_style = match SidetoneStyle::parse(&cli.tone_style) {
+        Some(s) => s,
+        None => {
+            eprintln!(
+                "unknown --tone-style '{}' (expected one of: pure, crisp, warm, buzzer, 8bit, chiptune, organ, bell, pluck, clicky, spark, submarine, flute, laser)",
+                cli.tone_style
+            );
+            std::process::exit(1);
+        }
+    };
+
     // Start PC sidetone BEFORE entering alternate screen so ALSA/PipeWire stderr cannot corrupt TUI.
     let sidetone_ctrl = SidetoneControl::new(cli.tone, cli.no_sidetone);
     sidetone_ctrl.set_volume(cli.sidetone_vol);
+    sidetone_ctrl.set_style(tone_style);
     sidetone_ctrl.set_tx_enabled(!cli.no_tx);
     let (_sidetone_stream, sidetone_res) = if cli.no_sidetone {
         (None, Err("disabled".to_string()))
@@ -2270,9 +2426,9 @@ fn main() -> io::Result<()> {
         ))
     };
 
-    // Start PipeWire RX audio + CW Squelch + Wayland overlay + Pico CW signal LED.
-    let (mut rx_handle, rx_error) = if cli.no_rx_audio {
-        (None, None)
+    // Start PipeWire RX audio + CW Squelch + Wayland overlay + Pico CW signal LED + RX event log.
+    let (mut rx_handle, rx_logger, rx_error) = if cli.no_rx_audio {
+        (None, None, None)
     } else {
         let overlay = match OverlayDot::spawn(cli.dot_size, cli.dot_margin) {
             Ok(ov) => Some(ov),
@@ -2300,20 +2456,61 @@ fn main() -> io::Result<()> {
                 None => (cli.gain.clamp(0.0, 4.0) * 100.0).round() as u32,
             },
         };
-        match RxAudioHandle::spawn(rx_cfg, overlay, Some(pico_out.clone())) {
-            Ok(h) => (Some(h), None),
+        let init_sq_params = SquelchParams {
+            mode: rx_cfg.mode,
+            pitch_hz: rx_cfg.pitch_hz.clamp(MIN_CW_PITCH_HZ, MAX_CW_PITCH_HZ),
+            purity_threshold_pct: match (rx_cfg.mode, rx_cfg.threshold) {
+                (SquelchMode::Purity | SquelchMode::Narrow, Some(t)) => {
+                    t.clamp(MIN_PURITY_THRESHOLD_PCT, MAX_PURITY_THRESHOLD_PCT)
+                }
+                _ => DEFAULT_PURITY_THRESHOLD_PCT,
+            },
+            level_threshold_db: match (rx_cfg.mode, rx_cfg.threshold) {
+                (SquelchMode::Level, Some(t)) => {
+                    t.clamp(MIN_LEVEL_THRESHOLD_DB, MAX_LEVEL_THRESHOLD_DB)
+                }
+                _ => DEFAULT_LEVEL_THRESHOLD_DB,
+            },
+            hang_ms: rx_cfg.hang_ms.clamp(MIN_HANG_MS, MAX_HANG_MS),
+            bypass: rx_cfg.bypass,
+            mute: rx_cfg.mute,
+            soft_dim: false,
+            output_gain: rx_cfg.volume_pct as f32 / 100.0,
+        };
+        let logger = if cli.no_rx_log {
+            None
+        } else {
+            let log_path = cli
+                .rx_log
+                .clone()
+                .unwrap_or_else(RxEventLogger::default_path);
+            match RxEventLogger::open(log_path, rx_cfg.rate, init_sq_params) {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    if cli.headless || cli.verbose {
+                        eprintln!("cw-tui: RX event log disabled ({e})");
+                    }
+                    None
+                }
+            }
+        };
+        match RxAudioHandle::spawn(rx_cfg, overlay, Some(pico_out.clone()), logger.clone()) {
+            Ok(h) => (Some(h), logger, None),
             Err(e) => {
+                if let Some(l) = logger {
+                    l.close();
+                }
                 if cli.headless || cli.verbose {
                     eprintln!("cw-tui: RX audio unavailable ({e})");
                 }
-                (None, Some(e))
+                (None, None, Some(e))
             }
         }
     };
 
     if cli.headless {
         let rx_shared = rx_handle.as_ref().map(|h| h.shared());
-        run_headless(&cli, rx_shared);
+        run_headless(&cli, rx_shared, rx_logger.as_ref());
     } else {
         let default_hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
@@ -2327,7 +2524,13 @@ fn main() -> io::Result<()> {
 
         while !app.should_quit {
             while let Some(notice) = client.try_recv() {
-                app.handle_server_notice(notice, &sidetone_ctrl, paddle.as_ref(), &local_keyer);
+                app.handle_server_notice(
+                    notice,
+                    &sidetone_ctrl,
+                    paddle.as_ref(),
+                    &local_keyer,
+                    rx_logger.as_ref(),
+                );
             }
             while let Some(notice) = local_keyer.try_recv() {
                 app.handle_local_notice(notice);
@@ -2351,6 +2554,7 @@ fn main() -> io::Result<()> {
                         paddle.as_ref(),
                         &local_keyer,
                         &sidetone_ctrl,
+                        &pico_out,
                         rx_shared,
                     ),
                     Event::Mouse(mouse) => app.handle_mouse(
@@ -2359,6 +2563,7 @@ fn main() -> io::Result<()> {
                         paddle.as_ref(),
                         &local_keyer,
                         &sidetone_ctrl,
+                        &pico_out,
                         rx_shared,
                     ),
                     _ => {}
@@ -2367,9 +2572,12 @@ fn main() -> io::Result<()> {
         }
     }
 
-    // Clean teardown: stop audio & force LED + charger OFF before closing serial/TCP.
+    // Clean teardown: stop audio & flush RX event log & force LED + charger OFF before closing serial/TCP.
     if let Some(ref mut h) = rx_handle {
         h.stop();
+    }
+    if let Some(ref log) = rx_logger {
+        log.close();
     }
     pico_out.shutdown();
     if let Some(p) = paddle {

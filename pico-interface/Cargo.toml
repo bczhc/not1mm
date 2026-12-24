@@ -5,6 +5,7 @@ edition = "2024"
 name = "pico-interface"
 version = "0.1.0"
 license = "MIT OR Apache-2.0"
+default-run = "pico-interface"
 
 [dependencies]
 cortex-m = "0.7"

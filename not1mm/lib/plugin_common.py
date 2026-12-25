@@ -90,6 +90,7 @@ def gen_adif(self, cabrillo_name: str, contest_id=""):
     now = datetime.datetime.now(tz=datetime.UTC)
     date_time = now.strftime("%Y-%m-%d_%H-%M-%S")
     station_callsign = self.station.get("Call", "").upper()
+    my_gridsquare = (self.station.get("GridSquare", "") or "").strip()
     filename = (
         str(Path.home())
         + "/"
@@ -148,6 +149,16 @@ def gen_adif(self, cabrillo_name: str, contest_id=""):
                         end="\r\n",
                         file=file_descriptor,
                     )
+                except TypeError:
+                    ...
+
+                try:
+                    if my_gridsquare:
+                        print(
+                            f"<MY_GRIDSQUARE:{len(my_gridsquare.encode('utf-8'))}>{my_gridsquare}",
+                            end="\r\n",
+                            file=file_descriptor,
+                        )
                 except TypeError:
                     ...
 

@@ -13,6 +13,7 @@ Changes over upstream:
 - Add General Contest and 9A DX Contest plugins.
 - Remove the startup version-check popup.
 - Fix ADIF import corrupting UTF-8 byte-length fields.
+- Export station `GridSquare` as `MY_GRIDSQUARE` in ADIF exports.
 - Fix various crash bugs.
 
 Modifications are done using Claude:deepseek-v4-pro, Antigravity:gemini-neon.
